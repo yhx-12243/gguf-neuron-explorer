@@ -59,6 +59,8 @@
 - MoE 模型：granite-3.1-1b-a400m 和 LFM2-8B-A1B。参见[混合专家](#混合专家)。
 - SenseNova-Loop-9B（arch `sensenova_loop`，第 4–27 层运行两次）。官方 llama.cpp 目前还无法加载它：需要一个专用环境，使用两种 llama.cpp fork 之一（各自使用自己的 GGUF 文件），并对 llama-cpp-python 0.3.36 做修正。模型团队的 fork（OpenSenseNova/llama.cpp，基于 llama.cpp 1.0）读取 sensenova/SenseNova-Loop-9B-GGUF 的官方 GGUF 文件，包括 BF16；GuideboardLabs fork（基于 llama.cpp 0.8）读取 guideboardlabs/SenseNova-Loop-9B-GGUF，生成速度约快 5 倍。该选哪个见 [docs/sensenova_loop.md](docs/sensenova_loop.md)，补丁见 [third_party/sensenova-loop/](third_party/sensenova-loop/README.md)。
 - Inkling-2-Mini（arch `inkling2_loop`，第 6–17 层运行三次，并在回答前写思考的 MoE）。gne 可以读取其内部（`gne inkling …`），运行 CHiPS 流程（方向、对每个注意力头 / 注意力整体 / 整个 MLP / 专家神经元排序、组、配方）与“从剩余中添加”，导出 LoRA，按原大小烘焙配方（也可烘焙到同一模型的另一量化），在思考后的回答上评估，并进行折叠思考的对话。FiSH、键、lens 等其他基于方向的功能会给出原因后停止。需要合并了 PR #32704 的提交（`690b87d8`，2026-11-21）或之后版本的 llama.cpp、用于读取内部的名称补丁 [third_party/inkling2/](third_party/inkling2/README.md)，以及修正 llama-cpp-python 0.3.36 的专用环境。主要在 UD-IQ2_XXS 和公开模板上验证。参见 [docs/inkling2.md](docs/inkling2.md)。
+- Ternary-Bonsai-2.5-27B（prism-ml，arch `qwen35`，将块 Hadamard 旋转折叠进权重的输入轴后保存的 Q2_0 三值模型）。gne 会把折叠的权重还原到真实基底再读取，因此 CHiPS 流程（排序、组、从剩余中添加、配方、聊天、LoRA）可用，`headproj export --bake` 通过移动 Q2_0 代码按原文件大小写入投影配方（`auto` 在编辑无法保留时按张量回退到 Q8_0）。需要通过 `LLAMA_CPP_LIB_PATH` 使用主线 llama.cpp（b11556 或之后）。CHiPS 流程以外的功能尚未在旋转后的权重上验证。参见 [docs/bonsai25.md](docs/bonsai25.md)。
+- Qwen4-35B-A3B（arch `qwen4exp`，与 Qwen3.8-Flash-Next 结构相同：40 层、四条残差流、每层都是 MoE、n-gram 嵌入表在单独的分割文件中）。已在真实权重上验证（Modal GPU 上的 UD-Q4_K_XL 和 UD-Q8_K_XL）：加载、`gne verify`、普通回复、使用默认选择方式的 CHiPS 流程（按写入量排序；由部件重建的层更新与捕获的残差相差 0.04%），以及把投影配方按原类型、原大小烘焙进分割文件。停止并选择流程（`--rank causal`）只在同结构的小型随机模型上验证过。需要通过 `LLAMA_CPP_LIB_PATH` 使用 2026 年 12 月或之后的 llama.cpp（Modal 上为 `GNE_MODAL_LLAMA_CPP`）。参见 [docs/qwen4exp.md](docs/qwen4exp.md)。
 - 对于尚未使用过的模型，请先运行 `gne verify`。
 
 ## 安装
@@ -267,6 +269,8 @@ gne steer -m M --unit 12:E37:N511:x2 -p "..." --compare
 - **“推荐”只是参考（v0.9.0）：** 比较表中的推荐组，是工具按投影值（剩余问题数和 B 侧偏移；若没有组达到目标，则为组效果）所选出的组。它不是合格判定，也没有查看回复：回复校验只检查回复是否损坏（重复或空回复是否增多）。实际使用时，A 侧下降最多的组往往比推荐组给出更好的回复，而且即使没有推荐组，候选组通常也可以使用。因此，表中还会给沿原方向、原目标测得 A 侧平均值最小的组标上“A 侧下降最多”（如果与推荐是同一行，会并排显示两个标记；行和结果中的 `most_reduced`，以及 UI、CLI 和 MCP 都会提供）。回复校验中回复损坏的组会保留标记，并在旁边显示警告。无论使用哪个组，都请在聊天中调整强度并确认回复（可通过“将此强度应用到配方”保存；CLI 中使用 `gne recipe-scale`）。没有推荐组时，消息会指出 A 侧下降最多的组并给出这一提示，而不是停在“没有任何组满足条件”。推荐规则本身没有改变。
 
 - **逐个加入候选单元（v0.10.1）：** CHiPS 结果中候选表的每一行（按写入量排序、“逐个确认前几名”，以及“停止并选择”流程中的因果表和效率表）都有“加入配方”。它会将该单元作为本次运行方向的投影单元加入当前配方；强度取包含该单元的最小组中该单元的强度，若不属于任何组则为 1（按钮说明会写明是哪种）。以强度 1 加入的单元（不属于任何组，或在配方面板、`gne recipe-add` 中省略 `sS`）会显示提示，并在修改强度前一直标记在配方的行上，因为 1 是初始值，往往弱到不会体现在回复中。已在配方中的单元会显示“已在配方中”，再次点击会移除。同一部件使用另一方向时是单独的行（LoRA 按方向区分），因此来自其他运行或“从剩余中添加”的单元会保留各自方向。每个组行都有“加入缺少的单元”：只加入配方中没有的单元，并保持已有单元的强度。配方面板可用文本添加一个单元（“添加单元”，与 `--unit` 写法相同；当配方有默认方向，或所有行只使用一个方向时可省略 `@NAME`），并会针对已加载的模型检查。命令行：`gne recipe-add --recipe R.yaml --unit 14:H19:s4@NAME [--unit …] [--out R2.yaml] [--replace]`（已有同一单元时会停止；`--replace` 会更新强度）。候选表中的数值是单独应用该单元时测得的，因此加入后请确认回复并调整强度。Inkling 2 同样适用；层 6～17 的整层单元和专家单元会带上 ×3。
+- **带思考的模型（v0.11.0）：** 当模型的聊天模板默认会思考（Qwen3.x、Qwen4、Ternary-Bonsai 2.5）时，CHiPS 流程、`gne chat`、`gne behave`、`gne eval` 和 OpenAI 兼容 API 都会按模型的通常用法带思考渲染提示词（`--no-thinking` 可关闭；`--reasoning-effort` 传入模板的思考量名称）。带思考时，构建和测量方向的默认位置是 `answer`（`</think>` 之后、决定回答第一个 token 的位置）；此时 `last` 是模板打开的 `<think>` 行。回复位置会先让改写前的模型写出回复（greedy，思考最多 1,024 token）并缓存。结果、方向和配方都会记录是否带思考构建。键和 FiSH 仍然不带思考构建。详情见 [docs/head-component-steering.md](docs/head-component-steering.md) 第 3.10 节。
+- **每个组的剩余问题（v0.11.0）：** 在 CHiPS 结果的分配表中，点击某行的“剩余”数量会打开列表，列出应用该组后投影值仍高于目标的 A 侧问题：问题文本、应用前后的投影值，按值从大到小排序，并提供显示全部问题的开关和将列表保存为 JSON 的按钮。`gne heads remaining --name NAME --row s1`（或 `--row 24`）可在不加载模型的情况下输出同一列表。v0.11.0 之前生成的结果只保存数量。
 
 比较表的“剩余”列统计某组未能降到目标的 A 侧问题数。`gne heads refine --name NAME`（表中的“从剩余中添加”）只将这些剩余问题作为 A 侧、原始 B 侧问题作为 B 侧，在两侧应用该组后重建方向，并运行相同步骤来选出要添加的单元和强度。该组已经改变的部分在两侧相同，因此新方向只保留该组尚未消除的差异。添加的单元是在应用原组的状态下找到的，因此绝不单独使用：对于比较表中的每个组（使用 `--rank writes` 时还包括提高倍率前的 s=1 组），它会写出将原组与该组合并的配方，并沿原方向、相对原目标重新测量合并前（仅原组）和合并后（合并配方）的剩余数量、A 侧平均值以及 B 侧变化量和正交偏移。在 UI 中，每一行都会显示原组（浅色、可折叠）与添加组，以及合并后的前 → 后数值；“替换配方”和“发送到评估”按钮始终使用合并配方（仅添加组在新方向下的数值会显示在每行下方供参考）。代表合并配方也会执行与原始运行相同的回复校验（`--check-replies 0` 可关闭）。对此类结果再次运行“从剩余中添加”会叠加：基础变为该行的合并配方（原组加上此前所有轮次的添加），并且每一轮都沿原方向和原目标测量。每个单元都会记录添加轮次；如果一个单元以两个方向出现，会在表和 CLI 输出中显示（两个投影都会应用）。只有添加组的强度会提高，原组保持强度不变。推荐行根据将要使用的合并配方数值（沿原方向、原目标的剩余数量、组效果以及 B 侧变化量和正交偏移）来选择：添加后剩余数量增加、组效果下降或超过 B 侧上限且比基础更差的行不会被推荐；没有任何行改善时则不推荐（保持基础较为稳妥，但候选行仍保留在表中可供选择；合并配方使 A 侧下降最多的行会标上“A 侧下降最多”）。如果推荐行的回复损坏，则使用下一行（`--rank writes` 运行的推荐组也如此：回复校验中回复损坏的组不会被推荐，并继续检查下一组）。v0.8.3 及之前的叠加结果只会在合并配方中保留上一轮的添加，并丢失原组（已在 v0.8.4 修复；用 v0.8.3 或更早版本叠加的结果会作为基础被拒绝）。
 
@@ -502,6 +506,8 @@ gne modal run -- heads pipeline --spec /data/inputs/spec.json -m /models/.../...
 gne modal get gne/<model_id> ./results
 ```
 
+对于 llama-cpp-python 0.3.36 内置的 llama.cpp 仍无法读取的模型，可在调用 `gne modal …` 时设置 `GNE_MODAL_LLAMA_CPP=<llama.cpp 提交>`：镜像会构建该提交的 ggml-org/llama.cpp 并使用它（参见 [docs/modal.md](docs/modal.md)）。
+
 `gne modal hf-upload` 使用存储在 Modal secret 中的 token，将文件从 Volume 直接推送到 Hugging Face。`gne modal ps`、`gne modal stop --all` 和 `gne modal cost` 可显示正在运行的内容、停止它们，并显示本月账单。只会上传 `gne/` 和 `configs/` 中由 git 跟踪的文件，以及你在 `gne modal put` 中指定的内容。参见 [docs/modal.md](docs/modal.md)（日语）。这尚未在真实权重上运行过。
 
 ## Web UI
@@ -614,9 +620,10 @@ python -m pytest -q
 - [docs/setup.md](docs/setup.md)：WSL 下的 CUDA / ROCm、每个 GPU 一个环境，以及 worker。
 - [CHiPS：知道与回答之间的少数注意力头](https://balaena01.github.io/chips-steering/)：文章，包含测量结果与数据。
 - [FiSH：改写少数闲置神经元，让模型只在特定场景改变语气](https://balaena01.github.io/fish-steering/)：文章，包含测量结果与数据。
-- [docs/qwen4exp.md](docs/qwen4exp.md)：Qwen3.8-Flash-Next（`qwen4exp`）：分割 GGUF 文件、四条残差流，以及在不使用 control vector 时哪些功能可用。
+- [docs/qwen4exp.md](docs/qwen4exp.md)：Qwen3.8-Flash-Next 与 Qwen4-35B-A3B（`qwen4exp`）：分割 GGUF 文件、四条残差流、在不使用 control vector 时哪些功能可用，以及在真实 Qwen4-35B-A3B 权重上验证了什么。
 - [docs/sensenova_loop.md](docs/sensenova_loop.md)：SenseNova-Loop-9B（`sensenova_loop`）：如何构建环境、层运行两次时的层编号、改写作用于两次运行还是单次运行，以及按运行分别运行 CHiPS。
 - [docs/inkling2.md](docs/inkling2.md)：Inkling-2-Mini（`inkling2_loop`）：如何构建环境、结构（三次运行、多条残差流）、段编号、对话中的思考、读取内部、CHiPS 流程、导出与烘焙（原大小、`--into`）、评估，以及哪些功能会停止。
+- [docs/bonsai25.md](docs/bonsai25.md)：Ternary-Bonsai 2.5（prism.hadamard）：旋转后的权重、CHiPS 流程，以及在 Q2_0 三值格上的原大小烘焙。
 - [docs/head-component-steering.md](docs/head-component-steering.md)：CHiPS，只改变少数由因果选出的注意力头中沿方向的分量（`mode: proj`、`gne direction score`、`gne heads causal`、`gne heads allocate`、`gne eval --compare-methods`），以及它与全层消融的关系。
 - [docs/keyed-write.md](docs/keyed-write.md)：键控写入。只有当从对照集构建的键对写入残差流的权重矩阵输入产生反应时，才进行秩 1 写入（`mode: keyed`、`gne direction key`、`gne direction key-check`），包含句子结尾的完整示例、它与 CHiPS 的关系，以及如何寻找键有效的位置（`gne direction key-causal`）。
 - [docs/persona_workflow.md](docs/persona_workflow.md)：从神经元逐步构建人格（使用 `examples/persona_neurons/` 中的脚本，并以病娇案例作为完整示例），并从示例对话中提取注意力头与神经元。

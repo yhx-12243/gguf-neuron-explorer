@@ -382,7 +382,8 @@ def info(c: Common, holder: dict,
         ("post_ffw_norm / ffn_down.scale",
          f"{'有' if m['has_post_ffn_norm'] else '无'} / {'有' if m['ffn_down_scale'] else '无'}"),
         ("chat template", "有" if m["has_chat_template"] else "无"),
-        ("bake", (f"可（{b['mode']}）" if b["supported"] else "不可") + f"：{b['reason']}（表：{b['checked_llama_cpp']}）"),
+        # 足す押し方(add)を ffn_down.bias に焼く gne bake の可否。CHiPS の射影の焼き込み(headproj export --bake)とは別
+        ("烘焙（把 add 写入 bias）", (f"可（{b['mode']}）" if b["supported"] else "不可") + f"：{b['reason']}（表：{b['checked_llama_cpp']}）"),
         ("统计", f"resid {'有' if d['stats']['resid'] else '无'}、act 层 {d['stats']['act_layers'] or '无'}"),
     ]
     rw = d.get("residual_writers")
@@ -906,7 +907,10 @@ def eval_cmd(c: Common, holder: dict, recipe: Optional[Path] = _RECIPE, unit: Op
              items: Optional[str] = typer.Option(None, "--items", help="Inkling 2：问题数量 exact,format,mix,persona（默认 8,4,4,4。all 表示全部。"
                                                                     "等间隔抽取）"),
              reasoning_tokens: Optional[int] = typer.Option(None, "--reasoning-tokens",
-                                                            help="Inkling 2：思考上限（token，默认 512）。让思考和回答合计写到上限 + 回答长度"),
+                                                            help="Inkling 2、带思考：思考上限（token，默认 512）。让思考与回答合计写到上限 + 回答长度"),
+             thinking: Optional[bool] = typer.Option(None, "--thinking/--no-thinking", help="带思考 / 不带思考渲染（<think> 形式的模型。省略则使用模型默认：聊天模板默认思考的形式（Qwen3.x、Bonsai 2.5）为带思考，否则不带思考）"
+                                                     "。带思考时与 Inkling 2 相同，读取回复的指标在 </think> 之后的回答上测量（问题数和倍率的默认值也相同）"),
+             reasoning_effort: Optional[str] = typer.Option(None, "--reasoning-effort", help="思考量（聊天模板的 reasoning_effort。Bonsai 2.5 为 xhigh / medium / low。省略则使用模板默认值）"),
              when: Optional[str] = _WHEN, lora_when: str = _LORA_WHEN,
              judge_model: Optional[Path] = typer.Option(None, "--judge-model", help="用于人格评分的另一个 GGUF（可选）"),
              judge_target: Optional[str] = typer.Option(None, "--judge-target", help="要评分的目的人格（例 'a yandere anime girl'）"),
@@ -995,7 +999,9 @@ def eval_cmd(c: Common, holder: dict, recipe: Optional[Path] = _RECIPE, unit: Op
                control_pool=control_pool, direction_metrics=direction_metrics, dir_max_examples=dir_max_examples or None,
                keyed_contrast=keyed_contrast, keyed_metrics=keyed, keyed_examples=keyed_examples or None,
                keyed_match=keyed_match, keyed_pseudo=keyed_pseudo, keyed_subset=keyed_subset,
-               **({"items": items, "reasoning_tokens": reasoning_tokens} if items is not None or reasoning_tokens is not None else {}))
+               **({"items": items, "reasoning_tokens": reasoning_tokens} if items is not None or reasoning_tokens is not None else {}),
+               **({"thinking": thinking} if thinking is not None else {}),
+               **({"reasoning_effort": reasoning_effort} if reasoning_effort is not None else {}))
     th = d["suite"]["thresholds"]
     nc = d.get("random_controls") or 0
     head = f"{'倍率':>5} {'能力':>6} {'下降pt':>6} {'ppl':>8} {'恶化%':>7} {'混入':>6} {'新词':>5} {'d4':>5} {'截断':>4}"
@@ -1059,7 +1065,8 @@ def eval_cmd(c: Common, holder: dict, recipe: Optional[Path] = _RECIPE, unit: Op
         lines.append(line + ("  可发布" if row["shippable"] else "  " + "、".join(k for k, ok in row["ok"].items() if not ok) + " ×"))
     ok = [r_["dose"] for r_ in d["rows"] if r_["shippable"] and r_["dose"] > 0]
     verdict = (f"可发布的最大倍率：{max(ok):g}" if ok else "没有可发布的倍率（0 除外）")
-    text = (f"eval {d['name']}（when={d['when']}、{d['suite']['n_tasks']} 个任务、{d['seconds']:.0f} 秒）→ {d['path']}\n"
+    text = (f"eval {d['name']}（when={d['when']}、{d['suite']['n_tasks']} 个任务、{d['seconds']:.0f} 秒"
+            + ("、不带思考" if (d.get("thinking") or {}).get("on") is False else "") + f"）→ {d['path']}\n"
             + "\n".join(lines) + f"\n标准：能力下降不超过 {th['capability_drop_pt']:g}pt、ppl 上升不超过 {th['ppl_worse_pct']:g}%、混入不增加。"
             + verdict)
     if nc:
@@ -1073,11 +1080,13 @@ def eval_cmd(c: Common, holder: dict, recipe: Optional[Path] = _RECIPE, unit: Op
                  + ("" if rcd["head_controls"] or not head_controls else "配方不含注意力头，因此无法创建注意力头对照"))
     if dmx:
         text += (f"\n方向 {dmx['direction']}（L{dmx['layers'][-1]}）：下降 = A 侧投影值下降幅度，A正交 / B正交 = 残差差的正交分量 ÷ 残差" + ("，一致率 = A 侧判定（validate.match）" if dmx.get("behavior") else ""))
-        if inkd:
+        if inkd and inkd.get("kind") != "think":
             text += "（Inkling 2：不读取残差，而是读取第 6～17 层最后一段的 MLP 输入和最后混合的输出。点 48 = 最后混合的输出）"
     if inkd:
         it = inkd["items"]
-        text += (f"\nInkling 2：读取回复的指标（能力、混入、新词、judge、反应性、一致率）是在思考之后的回答上测量的（思考上限 "
+        thk = inkd.get("thinking") or {}
+        text += (("\n带思考" + (f"(reasoning_effort {thk['effort']})" if thk.get("effort") else "") if inkd.get("kind") == "think"
+                  else "\nInkling 2") + f"\nInkling 2：读取回复的指标（能力、混入、新词、judge、反应性、一致率）是在思考之后的回答上测量的（思考上限 "
                  f"{inkd['reasoning_tokens']} token，问题 exact {it['exact']}、format {it['format']}、mix {it['mix']}、persona {it['persona']}。"
                  "各倍率都会写自己的思考）。ppl 是直接读取参考文本的值。空 = 回答为空，思考截断 = 思考途中达到上限，"
                  "循环 = 重复，回答截断 = 回答达到上限被截断，思考 = 思考长度的中位数，回复lp下降 = 让模型读取无干预回复（思考和回答）时"
@@ -1424,14 +1433,26 @@ def chat(c: Common, holder: dict, recipe: Optional[Path] = _RECIPE, unit: Option
                                                         help="传给聊天模板的思考量（reasoning_effort。Inkling 2 为 none / minimal / "
                                                              "low / medium / high / xhigh / max 或 0～0.99。省略则使用模板默认值）"),
          hide_reasoning: bool = typer.Option(False, "--hide-reasoning",
-                                             help="对于在回答前写思考的模型（Inkling 2），不输出思考，只输出长度和回答"
-                                                  "（默认用 <think> … </think> 包围并输出思考）")):
+                                             help="对于在回答前写思考的模型（Inkling 2、带思考的 <think> 形式），不输出思考，只输出长度和回答"
+                                                  "（默认用 <think> … </think> 包围并输出思考）"),
+         thinking: Optional[bool] = typer.Option(None, "--thinking/--no-thinking",
+                                                 help="带思考 / 不带思考对话（<think> 形式的模型。省略则使用模型默认：聊天模板"
+                                                      "默认思考的形式（Qwen3.x、Bonsai 2.5）为带思考）。历史中只放入回答")):
     """−/0/+ 三列对比聊天（共享用户输入，逐列回复）。采样时三列使用相同 seed。"""
     from .chat import ChatState, chat_turn, effort_value, make_columns
+    from .think import template_thinks
     s = holder["session"] = c.session()
-    eff = effort_value(s.engine.chat_template, reasoning_effort)
-    if eff is not None:
-        s.engine.template_vars = {**s.engine.template_vars, "reasoning_effort": eff}
+    if s.weights.inkling is None and template_thinks(s.engine.chat_template):   # <think> の形のモデル: 既定はモデルの既定
+        on, eff = s.think_mode(thinking, reasoning_effort)
+        s.engine.think_default, s.engine.think_ctx = on, (on, eff)
+        if on and eff is not None:
+            s.engine.template_vars = {**s.engine.template_vars, "reasoning_effort": eff}
+    else:
+        if thinking:
+            raise GneError("BAD_ARGS", "该模型的聊天模板没有思考开关（<think>）")
+        eff = effort_value(s.engine.chat_template, reasoning_effort)
+        if eff is not None:
+            s.engine.template_vars = {**s.engine.template_vars, "reasoning_effort": eff}
     if when:
         from .when import parse_when
         parse_when(when)
@@ -2856,6 +2877,28 @@ def heads_writers(c: Common, holder: dict,
     return d, "\n".join(lines), 0
 
 
+@gne_command(heads_app, "remaining", "heads remaining")
+def heads_remaining(c: Common, holder: dict,
+                    name: str = typer.Option(..., "--name", help="批量结果的名称（heads pipeline）或分配结果的名称（heads allocate）"),
+                    row: str = typer.Option("s1", "--row", help="表的行：s1（s=1 的组）或部件数量的上限（例如 24）"),
+                    contrast: Optional[Path] = typer.Option(None, "--contrast", help="读取问题文本的对照集（默认使用本次批量所用的）"),
+                    show_all: bool = typer.Option(False, "--all", help="也显示下降的问题（默认只显示剩余问题）"),
+                    top: int = typer.Option(50, "--top", help="显示的行数（--json 时显示全部）")):
+    """配分の表の 1 行で、その組を当てても射影の値が目標を超えたまま残った A 側の質問を、値の大きい順に出す(モデルは読み込まない)。"""
+    s = holder["session"] = c.session()
+    d = s.heads_remaining(name, row, contrast=contrast)
+    rows = [r for r in d["rows"] if show_all or r["remains"]]
+    lines = [f"{name} 的行 {d['row']}：剩余问题 {d['remain']} / {d['n']}（L{d['score_layer']} 的投影值仍超过目标 {d['threshold']:.2f}）",
+             f"{'#':>5} {'前':>8} {'后':>8}  问题"]
+    for r in rows[:top]:
+        base = "—" if r["base"] is None else f"{r['base']:.2f}"
+        text = "（无法读取问题文本）" if r["text"] is None else " ".join(r["text"].split())
+        lines.append(f"{r['n']:>5} {base:>8} {r['value']:>8.2f}  {text[:100]}{'' if r['remains'] else '  （下降）'}")
+    if len(rows) > top:
+        lines.append(f"… 还有 {len(rows) - top} 行（可用 --top 增加）")
+    return d, "\n".join(lines), 0
+
+
 @gne_command(heads_app, "allocate", "heads allocate")
 def heads_allocate(c: Common, holder: dict,
                    name: str = typer.Option(..., "--name", help="方向名称"),
@@ -2913,7 +2956,11 @@ def behave_cmd(c: Common, holder: dict,
                judge: Optional[Path] = typer.Option(None, "--judge", exists=True, help="给读取方的提示词文件({q} 为问题，{a} 为回复)"),
                labels: str = typer.Option("R,P,C", "--labels", help="读取方的判定字符(取回复中最后出现的)"),
                max_tokens: int = typer.Option(400, "--max-tokens"),
-               thinking: bool = typer.Option(False, "--thinking", help="让模型带思考回答，只统计 </think> 之后"),
+               thinking: Optional[bool] = typer.Option(None, "--thinking/--no-thinking", help="带思考 / 不带思考渲染（<think> 形式的模型。省略则使用模型默认：聊天模板默认思考的形式（Qwen3.x、Bonsai 2.5）为带思考，否则不带思考）"
+                                                       "。带思考时只统计 </think> 之后的内容（思考中途被截断则为空）"),
+               reasoning_effort: Optional[str] = typer.Option(None, "--reasoning-effort", help="思考量（聊天模板的 reasoning_effort。Bonsai 2.5 为 xhigh / medium / low。省略则使用模板默认值）"),
+               reasoning_tokens: Optional[int] = typer.Option(None, "--reasoning-tokens",
+                                                              help="带思考时，在回答的 --max-tokens 上追加的思考上限（默认 1024）"),
                temperature: float = typer.Option(0.0, "--temperature", help="0 则为 greedy"),
                seeds: Optional[str] = typer.Option(None, "--seeds", help="有温度时，每个种子各 1 次(1,2,3)"),
                name: str = typer.Option("behave", "--name", help="保存名")):
@@ -2921,8 +2968,11 @@ def behave_cmd(c: Common, holder: dict,
     返事は <root>/behave/<model_id>/<名前>.json に残し、画面には数だけを出す。長さで結果が変わることがあるので、--max-tokens は十分に取る。"""
     s = holder["session"] = c.session()
     d = s.behave(prompts, recipes=list(recipe or []), match=match, judge=judge.read_text(encoding="utf-8") if judge else None,
-                 labels=labels, max_tokens=max_tokens, thinking=thinking, temperature=temperature, seeds=_ints(seeds), name=name)
-    lines = [f"{d['path']}({d['n_prompts']} 问、{d['max_tokens']} token" + ("、带思考" if thinking else "")
+                 labels=labels, max_tokens=max_tokens, thinking=thinking, temperature=temperature, seeds=_ints(seeds), name=name,
+                 reasoning_effort=reasoning_effort, reasoning_tokens=reasoning_tokens)
+    lines = [f"{d['path']}({d['n_prompts']} 问、{d['max_tokens']} token"
+             + (f"、带思考（思考上限 {d.get('reasoning_tokens', 0)}" + (f"、{d['reasoning_effort']}" if d.get("reasoning_effort") else "")
+                + "）" if d["thinking"] else "")
              + (f"、温度 {temperature:g}" if temperature > 0 else "、greedy") + ")"]
     for r in d["runs"]:
         c_ = r["counts"]
@@ -3041,6 +3091,26 @@ def headproj_ablate(c: Common, holder: dict,
     return d, "\n".join(lines), 0
 
 
+def _hadamard_bake_lines(d: dict) -> list[str]:
+    """prism.hadamard の焼き込みの表示: テンソルごとの書き方・編集の残り方・方向に沿わない変化・動かしたコード、比べの数。"""
+    out = [(f"{d['path']}（{d['bytes'] / 1e9:.2f} GB、" if d.get("path") else "仅计算不写入（--dry-run）、")
+           + ("保持原大小（除改写的张量外，其余字节不变）" if d["same_size"] else f"{d['growth_bytes'] / 2**20:+.1f} MiB") + "）"]
+    for p in d["tensors"]:
+        if "edit_kept" not in p:
+            out.append(f"  {p['tensor']}：{p['type']} → {p['to']}（{p['reason']}，{(p['bytes_to'] - p['bytes_from']) / 2**20:+.1f} MiB）")
+            continue
+        q2, q8 = p.get("llama_q2_0") or {}, p.get("q8_0") or {}
+        out.append(f"  {p['tensor']}：{p['type']} → {p['to']}"
+                   + (f"（改用 Q8_0 的原因：{p['fallback']}，{(p['bytes_to'] - p['bytes_from']) / 2**20:+.1f} MiB）" if p.get("fallback") else "")
+                   + f"  保留的编辑 {p['edit_kept']:.3f}，不沿方向的变化 ÷ 消除的成分 {p['off_over_removed']:.2f}，"
+                   f"代码 {p['codes_changed']:,} 个（列 {p['columns_touched']}）"
+                   + (f" | llama.cpp 的 Q2_0：{q2.get('edit_kept', float('nan')):.3f} / {q2.get('off_over_removed', float('nan')):.2f}" if q2 else "")
+                   + (f" | Q8_0: {q8.get('edit_kept', float('nan')):.3f} / {q8.get('off_over_removed', float('nan')):.2f}" if q8 else ""))
+    if d.get("record"):
+        out.append(f"记录：{d['record']}")
+    return out
+
+
 @gne_command(headproj_app, "export", "headproj export")
 def headproj_export(c: Common, holder: dict, recipe: Optional[Path] = _RECIPE, unit: Optional[list[str]] = _UNIT,
                     out: Optional[Path] = typer.Option(None, "--out", "-o", help=("输出（默认 <root>/export/<配方名>.lora.gguf；--bake 时为 -headproj.gguf。仅 keyed 的配方为 "
@@ -3073,14 +3143,17 @@ def headproj_export(c: Common, holder: dict, recipe: Optional[Path] = _RECIPE, u
         raise GneError("BAD_ARGS", "--in 与 --model 指向不同文件")
     s = holder["session"] = c.session(in_path)
     r = s.recipe(units=unit, path=recipe, default_direction=direction, direction_layer=direction_layer, default_key=key)
-    if dry_run and s.weights.inkling is None:
-        raise GneError("BAD_ARGS", "--dry-run 仅用于 Inkling 2 的烘焙")
+    hd = s.weights.hadamard is not None and bake      # prism.hadamard(Ternary-Bonsai 2.5)の焼き込み
+    if dry_run and s.weights.inkling is None and not hd:
+        raise GneError("BAD_ARGS", "--dry-run 仅用于 Inkling 2 和 prism.hadamard 模型的烘焙")
     out = None if dry_run else (out or s.default_export_path(r, bake=bake, kind="headproj"))
     d = s.headproj_export(r, out, bake=bake, requant=requant, via_f16=via_f16, imatrix=str(imatrix) if imatrix else None,
                           llama_quantize=llama_quantize, verify=verify, contrast=contrast, strip_meta=strip_meta, into=into,
                           lora_f16=lora_f16, name=name, **({"dry_run": True} if dry_run else {}))
     if s.weights.inkling is not None:                 # Inkling 2: テンソルごとの書き方と、ファイル・VRAM の増え方
         return d, "\n".join(_inkling_export_lines(d, bake)), 0
+    if hd:
+        return d, "\n".join(_hadamard_bake_lines(d)), 0
     lines = [f"{d['path']}（{d['bytes'] / 1e6:.2f} MB，{'烧录' if bake else 'LoRA'}"
              + (f"，名称字段 {d['general_name']!r}" if d.get("general_name") else "")
              + ("，不包含 gne 记录、原始模型名或标识符" if d.get("strip_meta") else "") + "）"]
@@ -3184,7 +3257,12 @@ def heads_pipeline(c: Common, holder: dict,
                    target: Optional[str] = typer.Option(None, "--target", help="难生效示例投影值目标：数值、B（消到 B 侧平均值）、mid（默认，A 与 B 中点）"),
                    n_heads: Optional[str] = typer.Option(None, "--n-heads", help="--rank causal：要比较的组的注意力头数量（默认 6,5,4）。--rank writes 使用 --n-units"),
                    max_examples: Optional[int] = typer.Option(None, "--max-examples", help="停止测量阶段使用的问题数量（默认 64，等间距抽稀）"),
-                   positions: Optional[str] = typer.Option(None, "--positions", help="创建方向的位置：last（默认）/ response 等。"
+                   positions: Optional[str] = typer.Option(None, "--positions", help="创建方向的位置：last（不带思考时的默认）/ response 等。"
+                                                           "带思考时的默认是 answer。带思考时（<think> 形式的模型），last 是问题最后一个 token = 模板打开的 "
+                                                           "<think> 行（思考开始的位置）。answer = </think> 之后、决定回答第一个 token 的位置 / "
+                                                           "response = 回答 token / reasoning = 思考 token / after:<正则表达式> = 回答中匹配之后"
+                                                           "（回复位置会先让改写前的模型以 greedy 写到思考 1024 + 回答 96 token，"
+                                                           "并记住后使用。思考中途达到上限的回复会被剔除并计数）。"
                                                            "Inkling 2 为 last / answer（思考之后、回答开头）/ response（全部回答 token）/ "
                                                             "reasoning / after:<正则表达式> / all / assistant（模型必定在回答前写思考，"
                                                            "因此若想针对回答写法，也请尝试 answer 或 response）"),
@@ -3209,6 +3287,9 @@ def heads_pipeline(c: Common, holder: dict,
                    strength: Optional[str] = typer.Option(None, "--strength", help="--rank writes：s=1 的组未达到目标时的强度决定方式。per_unit（默认：按单元分别调整，根据在投影值容易残留的问题上的效率提高）/ uniform（全部使用同一倍率，v0.8.2 及之前）"),
                    from_direction: Optional[str] = typer.Option(None, "--from-direction", help="使用已生成的方向向量（跳过方向构建。例如 heads geometry 保存的方向。作为批量的名称方向复制）"),
                    include_before: bool = typer.Option(False, "--include-before", help="仅 Inkling 2：将第 0～5 层（重复之前）的部件也纳入候选（默认不纳入）"),
+                   thinking: Optional[bool] = typer.Option(None, "--thinking/--no-thinking", help="带思考 / 不带思考渲染（<think> 形式的模型。省略则使用模型默认：聊天模板默认思考的形式（Qwen3.x、Bonsai 2.5）为带思考，否则不带思考）"
+                                                           "。带思考时测量位置（score_positions）的默认值也会统一为方向的位置"),
+                   reasoning_effort: Optional[str] = typer.Option(None, "--reasoning-effort", help="思考量（聊天模板的 reasoning_effort。Bonsai 2.5 为 xhigh / medium / low。省略则使用模板默认值）"),
                    yes: bool = _YES):
     """対照集合から、方向づくり → 基準層 → 候補づくり → 強さの配分 を 1 回で回す。候補づくりと配分は 2 通り:
     --rank writes(既定): 全部の部品(注意ヘッド・線形注意のヘッド、--unit-kinds all で MLP のニューロンも)を方向への書き込みの量で
@@ -3223,7 +3304,7 @@ def heads_pipeline(c: Common, holder: dict,
             "rank": rank, "unit_kinds": unit_kinds, "verify_top": verify_top, "verify_sample": verify_sample, "verify_mode": verify_mode,
             "n_units": _ints(n_units), "check_replies": check_replies, "check_tokens": check_tokens,
             "holdout": True if holdout else None, "loop_direction": loop_direction, "strength": strength,
-            "from_direction": from_direction}
+            "from_direction": from_direction, "thinking": thinking, "reasoning_effort": reasoning_effort}
     if include_before:
         if s.weights.inkling is None:
             raise GneError("BAD_ARGS", "--include-before 仅适用于 Inkling 2")
@@ -3245,7 +3326,7 @@ def heads_pipeline(c: Common, holder: dict,
              + (f"，复用已生成的{'、'.join({'direction': '方向', 'causal': '因果'}[x] for x in d['reused'])}" if d.get("reused") else "")
              + "）",
              rank_line, *pn_line,
-             f"1. 方向 {d['name']}（{d['direction']['positions']}，{d['direction']['seconds']:.0f} 秒）" + _from_dir_text(d),
+             f"1. 方向 {d['name']}（{d['direction']['positions']}{_think_text(d)}，{d['direction']['seconds']:.0f} 秒）" + _from_dir_text(d),
              f"2. 基准层 L{sc['base_layer']}（cohen_d 最大，停止测量阶段使用 {sc['n'].get('A')} 个问题）",
              f"3. 因果：测量层 L{','.join(map(str, ca['score_layers']))}、{ca['n_rows']} 个注意力头、前列 " +
              " ".join(f"L{r['layer']}H{r['head']}({r[ck]:+.2f}{'，仅破坏所以排除' if r.get('excluded') else ''})" for r in ca["top"][:6])
@@ -3289,6 +3370,19 @@ STRENGTH_JA = {"per_unit": "按单元", "uniform": "全部使用同一倍率"}
 WRITES_STOP = {"target": "全部为 s=1", "raised": "提高后达到目标", "s_max": "达到上限后停止", "drift": "因 B 侧正交分量偏移而停止",
                "iters": "达到轮数上限后停止",
                "b_move": "因 B 侧朝 A 侧移动而停止", "no_gain": "提高后也没有改善，因此停止"}
+
+
+def _think_text(d: dict) -> str:
+    """一括の結果の思考の有無(<think> の形のモデル)。記録の無い結果と思考の切り替えの無いモデルは何も出さない。
+    返事の位置なら、方向に使った会話の数と、思考の途中で上限に届いて外した数も出す。"""
+    th = d.get("thinking")
+    if not th or not th.get("on"):
+        return "、不带思考" if th else ""
+    dr = d.get("direction") or {}
+    dflt = "（带思考时的默认位置）" if d.get("positions_default") == "thinking" else ""
+    sk, ni = dr.get("skipped"), dr.get("n_items")
+    used = (f"、对话 A {ni['A']}、B {ni['B']}" if ni else "") + (f"、思考中途被截断而剔除的 A {sk.get('A', 0)}、B {sk.get('B', 0)}" if sk else "")
+    return dflt + "、带思考" + (f"（{th['effort']}）" if th.get("effort") else "") + used
 
 
 def _from_dir_text(d: dict) -> str:
@@ -3396,7 +3490,7 @@ def _inkling_pipeline_lines(d: dict) -> list[str]:
                  .format((ink.get("n_questions") or {}).get("direction", {}).get("A"), (ink.get("n_questions") or {}).get("direction", {}).get("B"),
                          ink["n_questions"]["measure"]["A"], ink["n_questions"]["measure"]["B"], ink["n_questions"]["total"]["A"],
                          ink["n_questions"]["total"]["B"], ink["n_questions"].get("max_examples")))] if ink.get("n_questions") else []),
-             f"1. 方向 {d['name']}（{d['direction']['positions']}，{d['direction']['seconds']:.0f} 秒"
+             f"1. 方向 {d['name']}（{d['direction']['positions']}{_think_text(d)}，{d['direction']['seconds']:.0f} 秒"
              + (f"，因找不到回答开头而无法读取的对话 A {d['direction']['skipped']['A']}、B {d['direction']['skipped']['B']}"
                 if any((d["direction"].get("skipped") or {}).values()) else "") + ")" + _from_dir_text(d),
              "2. 测量点（A 侧 / B 侧平均）：" + " | ".join(f"{x['label']} {x['A']:+.2f} / {x['B']:+.2f}" for x in d["score"]["layers"]),
@@ -3460,7 +3554,7 @@ def _pipeline_writes_lines(d: dict) -> list[str]:
              "选择方式：按写入量排列全部部件（--rank writes，默认。部件 "
              + "、".join(KIND_JA.get(k, k) for k in wr["kinds"])
              + "。v0.7.0 之前的选择方式是 --rank causal）",
-             f"1. 方向 {d['name']}（{d['direction']['positions']}，{d['direction']['seconds']:.0f} 秒）" + _from_dir_text(d),
+             f"1. 方向 {d['name']}（{d['direction']['positions']}{_think_text(d)}，{d['direction']['seconds']:.0f} 秒）" + _from_dir_text(d),
              f"2. 基准层 L{d['score']['base_layer']}（cohen_d 最大）",
              f"3. 写入排序：选择层 L{wr['select_layer']}，A {wr['n']['A']} 个问题、B {wr['n']['B']} 个问题，A−B 差距 {wr['gap']:.2f}，"
              f"部件 " + "、".join(f"{KIND_JA[k]} {n}" for k, n in wr["n_units"].items() if n) + f"（{wr['seconds']:.0f} 秒）",

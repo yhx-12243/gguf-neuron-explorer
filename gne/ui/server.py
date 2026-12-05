@@ -110,7 +110,8 @@ def create_app(session, *, warm: bool = True, openai: bool = False) -> FastAPI:
                 "heads": data.heads_list(), "writers": data.writers_list(),
                 "causal": data.causal_list(), "direction_sets": data.directions_list(),       # CHANGE-06 G
                 "keys": data.keys_list(),                                                     # CHANGE-07 G: 鍵つきの書き込みの鍵
-                "dose_spread": session.dose_spread()}                                         # 残差の大きさの偏り(v0.9.0)
+                "dose_spread": session.dose_spread(),                                         # 残差の大きさの偏り(v0.9.0)
+                "hadamard": session.weights.hadamard.describe() if session.weights.hadamard is not None else None}   # prism.hadamard
 
     @app.get("/api/vocab")
     def vocab():
@@ -303,6 +304,11 @@ def create_app(session, *, warm: bool = True, openai: bool = False) -> FastAPI:
         """一括(書き込みの量の流れ)の部品の順位(<name>.writes.json)。CHiPS の結果の「3. 書き込みの順位づけ」の表(v0.10.1)。
         確かめた部品には、確かめの段で測った値を添える。"""
         return data.pipeline_writes(name, top=top)
+
+    @app.get("/api/pipelines/{name}/remaining")
+    def pipeline_remaining(name: str, row: str):
+        """一括の配分の表の 1 行で、A 側の質問ごとの射影の値と、目標を超えて残った質問(CHiPS の結果の「残り」の数から開く)。"""
+        return data.pipeline_remaining(name, row)
 
     @app.get("/api/candidates")
     def candidates():

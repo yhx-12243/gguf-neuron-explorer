@@ -95,6 +95,25 @@ def is_inkling(session) -> bool:
     return getattr(getattr(session, "weights", None), "inkling", None) is not None
 
 
+def thinking_on(session) -> bool:
+    """<think> の形のモデルを思考ありで描いている(engine.thinking の中。gne eval・behave の既定、think.py)。"""
+    return (not is_inkling(session)) and bool(getattr(getattr(session, "engine", None), "think_default", False))
+
+
+def reasons(session) -> bool:
+    """答えの前に思考を書く: Inkling 2 か、思考ありの <think> の形のモデル。返事を読む指標を思考の後の答えで測る。"""
+    return is_inkling(session) or thinking_on(session)
+
+
+def answer_mark(session):
+    """返事の思考と答えの分け目(ink_answer に渡す): Inkling 2 は区切りのトークンの番号、<think> の形は ThinkFormat.mark。"""
+    if is_inkling(session):
+        from .inkling import ReplyMarks
+        return ReplyMarks(session.engine).text
+    from .think import ThinkFormat
+    return ThinkFormat(session.engine).mark
+
+
 def parse_items(spec) -> dict | None:
     """問題の数の指定("8,4,4,4" = exact・format・mix・persona、"all" = 全部、None = 既定)→ {種類: 数}(None は全部)。"""
     if spec is None or (isinstance(spec, str) and not spec.strip()):
@@ -127,18 +146,22 @@ def thin_suite(st: Suite, counts: dict | None) -> Suite:
                                persona=thin(st.persona, counts.get("persona", len(st.persona))))
 
 
-def ink_answer(engine, o: dict, mt: int, text_id: int | None) -> dict:
+def ink_answer(engine, o: dict, mt: int, text_id) -> dict:
     """Inkling 2 の返事(思考 + 回答の生成)→ 回答の部分だけの出力(text・token_ids は回答の最初の mt トークン、finish は
     回答が終わったら eog、長さで切れたら length)と、壊れ方の印(answer: 回答が始まったか、loop、cut_answer: 回答の長さに
     届く前に全体の上限で切れた)、思考の長さ。full_ids は思考を含む返事全体(回答の読み込みの確かめに使う)。"""
     from .behave import loop_like
     ids = [int(t) for t in o["token_ids"]]
     body = [t for t in ids if not engine.is_eog(t)]
-    if text_id is not None and text_id in ids:
-        k = ids.index(text_id)
+    mark = text_id if callable(text_id) else None            # <think> の形のモデル: think.ThinkFormat.mark(</think> の位置と答えの始まり)
+    if mark is None and text_id is not None and text_id in ids:
+        mark = lambda xs: (xs.index(text_id), xs.index(text_id) + 1)   # noqa: E731  Inkling 2: 区切りの次から答え
+    km = mark(ids) if mark is not None else None
+    if km is not None:
+        k, a = km
         ans = []
         ended = False
-        for t in ids[k + 1:]:
+        for t in ids[a:]:
             if engine.is_eog(t):
                 ended = True
                 break
@@ -147,7 +170,7 @@ def ink_answer(engine, o: dict, mt: int, text_id: int | None) -> dict:
         cut = ans[:mt]
         finish = "eog" if ended and len(ans) <= mt else "length"
         return {"text": engine.detokenize(cut), "token_ids": cut, "finish": finish, "answer": True, "reasoning_tokens": k,
-                "loop": loop_like(body), "cut_answer": (not ended) and len(ans) < mt, "full_ids": ids, "answer_at": k + 1}
+                "loop": loop_like(body), "cut_answer": (not ended) and len(ans) < mt, "full_ids": ids, "answer_at": a}
     return {"text": "", "token_ids": [], "finish": "length", "answer": False, "reasoning_tokens": len(body),
             "loop": loop_like(body), "cut_answer": False, "full_ids": ids, "answer_at": None}
 
@@ -168,7 +191,7 @@ def gen_answers(session, items, vecs, lora, when: str, tick, *, reasoning: int =
     """_generate と同じ items([(プロンプトか会話, 回答の長さ)])。Inkling 2 では思考の上限を足して生成し、回答の部分だけに
     する(ink_answer)。cache(無介入の腕の返事の置き場所)を渡すと、あればそれを読み、無ければ生成して書く。ほかのモデルは
     _generate そのまま。"""
-    if not is_inkling(session):                      # ほかのモデル: 前と同じ呼び方(既定の引数は渡さない)
+    if not reasons(session):                         # ほかのモデル: 前と同じ呼び方(既定の引数は渡さない)
         kw = {}
         if sampling is not None:
             kw["sampling"] = sampling
@@ -176,8 +199,7 @@ def gen_answers(session, items, vecs, lora, when: str, tick, *, reasoning: int =
             kw["lora_when"] = lora_when
         return _generate(session, items, vecs, lora, when, tick, **kw)
     e = session.engine
-    from .inkling import ReplyMarks
-    text_id = ReplyMarks(e).text
+    text_id = answer_mark(session)
     raw = None
     if cache is not None and cache.exists():
         try:
@@ -203,7 +225,7 @@ def base_cache(session, items, reasoning: int, when: str) -> Path:
     key = json.dumps({"items": [[pr, mt] for pr, mt in items], "reasoning": int(reasoning), "when": when,
                       "template_vars": getattr(session.engine, "template_vars", None) or {}}, sort_keys=True, ensure_ascii=False, default=str)
     sha = hashlib.sha256(key.encode()).hexdigest()[:16]
-    return session.store.root / "inkling" / session.meta.model_id / "eval" / f"{sha}.json"
+    return session.store.root / ("inkling" if is_inkling(session) else "thinking") / session.meta.model_id / "eval" / f"{sha}.json"
 
 
 def reply_logprob(session, prompts: list, base_outs: list[dict], lora, tick) -> list[tuple[float, float] | None]:
@@ -329,7 +351,7 @@ def _msgs(p: str | list[dict]) -> list[dict]:
 
 
 def _generate(session, items: list[tuple[str | list[dict], int]], vecs, lora, when: str,
-              tick: Callable[[int], None], sampling=None, thinking: bool = False, lora_when: str = "all") -> list[dict]:
+              tick: Callable[[int], None], sampling=None, thinking: bool | None = None, lora_when: str = "all") -> list[dict]:
     """items: [(プロンプトか会話, max_tokens)]。when = all ならまとめて(n_seq_max 本ずつ、n_ctx に収まる分)、それ以外は 1 本ずつ。
     sampling(engine.Sampling)を渡すとサンプリングで生成する。乱数は「seed + まとまりの番号」と、まとまりの中の位置で決まるので、
     同じ items を同じ順に渡せば(押し方を変えても)同じ乱数で引く。既定は greedy。
@@ -459,8 +481,8 @@ class Reactivity:
         return cls(d.get("name") or p.stem, p, pairs, match)
 
 
-def _ink_refuse(recipe: Recipe, *, when, lora_when, random_controls, head_controls) -> None:
-    """Inkling 2 の評価でまだ使えないもの(理由を添えて止める)。"""
+def ink_unsupported(recipe: Recipe, *, when, lora_when, random_controls, head_controls) -> list[str]:
+    """返事を読む指標を答えで測る評価(Inkling 2・思考あり)で、まだ使えないもの(無ければ空)。"""
     why = []
     if int(random_controls or 0) > 0 or int(head_controls or 0) > 0:
         why.append("随机对照（--random-controls、--head-controls。尚无法从 Inkling 的组件创建相同数量的随机组件）")
@@ -471,9 +493,15 @@ def _ink_refuse(recipe: Recipe, *, when, lora_when, random_controls, head_contro
         why.append("应用 LoRA 的位置（--lora-when。尚未决定应用于思考还是回答）")
     if recipe.keyed_units:
         why.append("keyed 单元")
+    return why
+
+
+def _ink_refuse(recipe: Recipe, *, when, lora_when, random_controls, head_controls) -> None:
+    """Inkling 2 の評価でまだ使えないもの(理由を添えて止める)。"""
+    why = ink_unsupported(recipe, when=when, lora_when=lora_when, random_controls=random_controls, head_controls=head_controls)
     if why:
-        raise GneError("ARCH_UNSUPPORTED", "Inkling 2 的评估中仍有不可用的项目：" + "、".join(why),
-                       "请移除后运行（docs/inkling2.md 的「评估」）")
+        raise GneError("ARCH_UNSUPPORTED", "Inkling 2 与带思考的评估中仍有不可用的项目：" + "、".join(why),
+                       "请移除后运行（docs/inkling2.md 的“评估”）。带思考的模型也可以用 --no-thinking 运行）")
 
 
 def reactivity_score(session, rc: Reactivity, recipe: Recipe | None, when: str, max_tokens: int,
@@ -550,13 +578,18 @@ class DirMetrics:
                                 max_examples=max_examples)
             beh_n = (min(8, max_examples or 8) if behavior_examples is None else behavior_examples)   # 返事を書かせる(思考つき)ので少なめ
         else:
-            if base_layer_of(ds) is None:
-                score_fn(session, ds, self.cs)
-                ds = session.direction_set(name)
-            b = base_layer_of(ds)
-            self.layers = sorted(set(layers)) if layers else sorted({b, max(score_layers_default(session, ds, b))})
-            self.sc = Scorer(session, ds, self.cs, layers=self.layers, max_examples=max_examples)
+            from .think import direction_think
+            with session.engine.thinking(*direction_think(ds)):   # 射影の値は方向を作ったときの描き方と位置で読む
+                if base_layer_of(ds) is None:
+                    score_fn(session, ds, self.cs)
+                    ds = session.direction_set(name)
+                b = base_layer_of(ds)
+                self.layers = sorted(set(layers)) if layers else sorted({b, max(score_layers_default(session, ds, b))})
+                self.sc = Scorer(session, ds, self.cs, layers=self.layers, max_examples=max_examples,
+                                 positions=str(ds.meta.get("positions") or "last") if direction_think(ds)[0] else "last")
             beh_n = max_examples if behavior_examples is None else behavior_examples
+            if thinking_on(session):                     # 返事を書かせる(思考つき)ので少なめ
+                beh_n = min(8, max_examples or 8) if behavior_examples is None else behavior_examples
         self.top = max(self.layers)
         self.name, self.ds = name, ds
         self.beh_examples = beh_n
@@ -677,7 +710,7 @@ def evaluate(session, recipe: Recipe, *, doses=(0, 0.25, 0.5, 0.75, 1.0), suite:
     from .controls import summarize as summarize_ctrl
     from .when import parse_when
     st = load_suite(suite)
-    ink = is_inkling(session)
+    ink = reasons(session)                          # Inkling 2 か思考ありの <think> の形のモデル: 答えで測る
     rsn = int(reasoning if reasoning is not None else INK_REASONING)
     if ink:
         _ink_refuse(recipe, when=when, lora_when=lora_when, random_controls=random_controls, head_controls=head_controls)
@@ -936,11 +969,15 @@ def evaluate(session, recipe: Recipe, *, doses=(0, 0.25, 0.5, 0.75, 1.0), suite:
             notes.append(f"keyed：未测量 eval 的选择性（{kblock['skipped']}）")
     ink_block = None
     if ink:
+        from .think import current
+        tk = current(session.engine)            # th(基準)を上書きしない
         ink_block = {"answer_level": True, "reasoning_tokens": rsn, "items": {k: len(getattr(st, k)) for k in ("exact", "format", "mix", "persona")},
+                     **({"kind": "think", "thinking": {"on": True, "effort": tk[1]}} if thinking_on(session) else {}),
                      "measures_answer": ["exact", "format", "mix", "persona", "judge", "reactivity", "rate"],
                      "measures_text": ["ppl"],
                      "reply_logprob": "让模型以 teacher-forced 方式读取无干预回复（思考与回答）时的平均对数概率（回答部分为 answer_logprob）",
-                     "direction_metrics": "按段读取 MLP 输入与最终混合输出" if dm is not None else None,
+                     "direction_metrics": ("按段读取 MLP 输入与最终混合输出" if is_inkling(session) else "按构建方向时的渲染方式读取")
+                     if dm is not None else None,
                      "not_measured": ["下一 token 的 KL（会读取思考开头，因此没有意义）", "随机对照", "限定场景的生成"],
                      "expected": expected}
     return {"recipe": recipe.to_dict(), "when": w, "random_controls": n_ctrl,

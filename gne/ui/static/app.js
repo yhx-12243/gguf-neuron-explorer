@@ -48,7 +48,6 @@ const mixerLabel = (li) => MIXER[li.mixer];
 // このモデルで書き込みの量での順位づけ(rank writes)を実行しない理由(実行できれば null)。サーバーの既定の切り替え(_rank_fallback)と同じ条件
 function writesBlocked(arch) {
   if (!arch) return null;
-  if (arch.hc_streams) return t("このモデルは残差が {n} 本の流れ(hyper-connections)なので、書き込みの量での順位づけは実行しません(未対応)。止めて選ぶ流れで実行し、切り替えたことを結果に出します。", { n: arch.hc_streams });
   const pn = (arch.layers || []).filter((li) => li.mixer === "attention" && li.post_norm_mixer && li.post_norm_mixer !== "?").length;
   if (pn) return t("このモデルでは注意の層 {n} 個で出力のあとに正規化があるので、書き込みの量での順位づけは実行しません(点数が残差での寄与を表さないため)。止めて選ぶ流れで実行し、切り替えたことを結果に出します。正規化を補正した点数が次の版で入るまでの扱いです。", { n: pn });
   return null;
@@ -999,6 +998,8 @@ async function setView(v) {
           onOverlay: (field) => { setView("map"); applyOverlay(field); },
           isLoop: () => !!(state.arch && state.arch.loop),               // 同じ層を 2 回実行するモデル(ループの中の部品の方向の欄)
           inkling: () => (state.arch && state.arch.inkling) || null,     // Inkling 2(答えの前に思考を書く。位置の選択・部品の名前)
+          thinkInfo: () => (state.model && state.model.meta.thinking) || null,   // <think> の形のモデル: 「思考あり」の欄
+          effortChoices: () => (state.model && state.model.meta.reasoning_effort_choices) || null,
           writesBlocked: () => writesBlocked(state.arch),               // 書き込みの量での順位づけを実行しないモデル(既定は止めて選ぶ流れ)
           // 候補を 1 個ずつレシピに足す(v0.10.1): 同じ部品・同じ方向の行があるか、別の方向で入っているか
           recipeHas: (q) => {
@@ -1065,6 +1066,7 @@ async function setView(v) {
     if (!state.model) { xv.innerHTML = `<p class="muted view-empty">${t("合成の構造には eval がありません")}</p>`; return; }
     if (!evalView) {
       evalView = new EvalView(xv, { recipe: state.recipe, inkling: () => !!(state.arch && state.arch.inkling),   // Inkling 2: 思考の後の回答で測る
+                                    thinkInfo: () => (state.model && state.model.meta.thinking) || null,           // <think> の形: 「思考あり」の欄
                                     onRun: (p) => jobsBar.start("eval", p).catch((e) => { state.note = `${t("エラー")}: ${e.message}`; updateStatus(); return null; }), onRunJob: (kind, params) => jobsBar.start(kind, params),          // 組・方式のレシピを読み込む
                                     onLoadProj: (name, specs) => replaceRecipe(name, () => state.recipe.loadProj(name, specs)),
                                     onLoadRecipe: async (rd, { scale = 1 } = {}) => {
@@ -1289,7 +1291,8 @@ async function main() {
                            plain: () => !!(state.arch && state.arch.inkling) && !(chat && chat.target === "recipe"),
                            reasoningFirst: () => !!(state.arch && state.arch.inkling),  // 答えの前に思考を書く(応答の長さの既定を長く)
                            effortChoices: () => (state.model && state.model.meta.reasoning_effort_choices !== undefined
-                             ? state.model.meta.reasoning_effort_choices : null) });         // 思考の量(テンプレートが使うときだけ)
+                             ? state.model.meta.reasoning_effort_choices : null),            // 思考の量(テンプレートが使うときだけ)
+                           thinkInfo: () => (state.model && state.model.meta.thinking) || null });   // <think> の形のモデルの思考の切り替え
     state.chat = chat;                                                   // 自動テスト用
     recipePanel = new RecipePanel($("#recipe-list"), state.recipe, {
       onOpen: (u) => openNeuron(u),
@@ -1310,6 +1313,7 @@ async function main() {
       postNorm: () => !!(state.arch && (state.arch.layers || []).some((li) => (li.post_norm_mixer && li.post_norm_mixer !== "?")
                                                                          || (li.post_norm_ffn && li.post_norm_ffn !== "?"))),
       inkling: () => (state.arch && state.arch.inkling) || null,         // Inkling 2: 部品の名前に回(×3)を出す
+      hadamard: () => !!(state.model && state.model.hadamard),          // prism.hadamard(Ternary-Bonsai 2.5): 元の大きさのままの焼き込み
     });
     headPanel = new HeadPanel($("#head-body"), {
       onRecipe: (L, h, k) => {

@@ -20,7 +20,7 @@ const NAME_RE = /^[\w.-]+$/;
 const PIPE_KEYS = ["positions", "score_positions", "target", "n_heads", "hard", "top_layers", "max_examples", "s_max", "direction_layer", "resume", "name",
                    "rank", "unit_kinds", "verify_top", "verify_sample", "verify_mode", "n_units", "check_replies", "check_tokens",
                    "score_layers", "select_layer", "candidate_layers", "always_layers", "include_score_layers", "same_reply", "loop_direction", "holdout",
-                   "strength", "from_direction"];
+                   "strength", "from_direction", "thinking", "reasoning_effort"];
 const DRAFT = "gne.pipeline.draft";               // 入力欄の下書き(このブラウザだけ)
 // 設定の欄 → ジョブの引数(spec の pipeline に値があれば、読み込んだときに欄に入れる)
 const FIELDS = [["target", "#pp-target"], ["n_heads", "#pp-nheads"], ["max_examples", "#pp-mx"], ["positions", "#pp-pos"],
@@ -147,6 +147,12 @@ const verdictNote = (c) => {
 };
 // 組の比較表の印(v0.9.0): 推奨(道具の規則で選んだ目安)と、A 側が最も下がった組(元の方向・元の目標で測った A 平均が最小)。
 // 同じ行なら 2 つ並べる。応答での確かめで応答が壊れたと分かった行は、最も下がった印の横に警告を並べる
+// 配分の表の「残り」の数。質問ごとの値が保存されている行は、押すと残った質問の一覧が開く(v0.11.0。前の版の結果は数だけ)
+const remainCell = (r, key, nA) => {
+  const txt = `${r.remain ?? "—"}${nA ? ` / ${nA}` : ""}`;
+  return r.a_values && key !== undefined && key !== null
+    ? `<button class="small pp-remain-btn" data-remain="${esc(String(key))}" title="${t("この組を当てても、射影の値が目標を超えたまま残った A 側の質問の一覧を開く")}">${txt}</button>` : txt;
+};
 const recBadge = (on) => (on ? ` <span class="badge pp-rec" title="${t("推奨は、道具の規則(残りの数・B 側のずれ)で選んだ目安です。合否の判定ではありません。応答は見ていません")}">${t("推奨")}</span>` : "");
 const mrBadge = (on, broke) => (on ? ` <span class="badge pp-mr" title="${t("元の方向・元の目標で測った A 側の射影の値の平均がいちばん小さい組。強さはチャットで調整してください")}">${t("A 側が最も下がった")}</span>${
   broke ? ` <span class="badge pp-mr-ng ng" title="${t("応答での確かめで、この組を当てると繰り返し・空の応答が増えました。強さを下げてから使ってください")}">${t("応答が壊れた")}</span>` : ""}` : "");
@@ -211,7 +217,9 @@ function dChart(layers, base, best) {
 
 export class PipelinePanel {
   constructor(root, { onRun, onShowDirection, onOpenHead, onOpenNeuron, onLoadProj, onEval, onOverlay, onOpenCandidates, isLoop, writesBlocked,
-                      inkling, onChatProj, recipeHas, onAddUnit, onRemoveUnit, onAddUnits } = {}) {
+                      inkling, onChatProj, recipeHas, onAddUnit, onRemoveUnit, onAddUnits, thinkInfo, effortChoices } = {}) {
+    this.thinkInfo = thinkInfo || (() => null);  // <think> の形のモデルの思考の切り替え({switch, default, effort_numeric})。無ければ null
+    this.effortChoices = effortChoices || (() => null);   // チャットテンプレートの reasoning_effort の名前
     // 候補を 1 個ずつレシピに足す(v0.10.1): (行) → { in: 同じ方向の行があるか, other: 別の方向の行の方向 }、足す・外す・組の足りない部品を足す
     this.recipeHas = recipeHas || (() => ({ in: null, other: [] }));
     this.onAddUnit = onAddUnit || (() => "added");
@@ -292,6 +300,7 @@ export class PipelinePanel {
       <div id="pp-result"></div>`;
     this.$ = (s) => root.querySelector(s);
     this.inklingForm();
+    this.thinkForm();
     const ta = this.$("#pp-text");
     try { ta.value = localStorage.getItem(DRAFT) || ""; } catch { /* 下書きが無くても使える */ }
     ta.addEventListener("input", () => this.check());
@@ -318,6 +327,7 @@ export class PipelinePanel {
     this.$("#pp-go").addEventListener("click", () => this.run());
     this.dirs = [];                              // 保存済みの方向(/api/directions)。「作り済みの方向で一括を流す」の選択肢
     this.loadDirs();
+    this.$("#pp-fromdir").addEventListener("change", () => this.followFromDir());   // check より先に、位置と思考をその方向に合わせる
     for (const sel of ["#pp-fromdir", "#pp-pos", "#pp-holdout"]) this.$(sel).addEventListener("change", () => this.check());
     this.$("#pp-rank").addEventListener("change", () => { this.rankForced = false; this.rankFields(); });
     this.rankFields();
@@ -338,6 +348,68 @@ export class PipelinePanel {
   }
 
   $$(s) { return [...this.root.querySelectorAll(s)]; }
+
+  // <think> の形のモデル: 「思考あり」の欄(既定はモデルの既定)と思考の量、思考ありのときの位置の選択
+  // 思考あり・思考の量の欄に値を入れる(記録が無ければ def)。位置の選択肢を入れ替えてから、記録の位置を選び直す
+  setThink(v, eff, def, positions) {
+    const box = this.$("#pp-think");
+    if (!box) return;
+    this.posPicked = !!positions;                 // JSON・その実行の設定に位置があれば、それを選んだものとして残す
+    const want = positions ? String(positions) : null;
+    box.checked = v === undefined || v === null ? !!def : !!v;
+    const ef = this.$("#pp-effort");
+    if (ef) ef.value = eff ? String(eff) : "";
+    this.thinkFields();                           // 位置の指定が無ければ、ここで既定(思考ありは answer、なしは last)になる
+    const pos = this.$("#pp-pos");
+    if (want === null) { this.$("#pp-pos-re-l").hidden = pos.value !== "after"; return; }   // 前に開いた結果の位置を引きずらない
+    if ([...pos.options].some((o) => o.value === want)) pos.value = want;
+    else if (String(want).startsWith("after:")) { pos.value = "after"; this.$("#pp-pos-re").value = want.slice(6); }
+    this.$("#pp-pos-re-l").hidden = pos.value !== "after";
+  }
+  // 結果の見出しの思考の有無(<think> の形のモデル。前の版の結果は記録が無いので思考なし)
+  thinkText(d) {
+    const th = d.thinking || (d.settings && d.settings.thinking !== undefined ? { on: d.settings.thinking, effort: d.settings.reasoning_effort } : null);
+    if (!th && !this.thinkInfo()) return "";
+    if (!th) return ` · ${t("思考なし(前の版の結果)")}`;
+    const dflt = d.positions_default === "thinking" ? ` (${t("思考ありの既定の位置")})` : "";
+    return th.on ? `${dflt} · ${t("思考あり")}${th.effort ? ` (${esc(th.effort)})` : ""}` : ` · ${t("思考なし")}`;
+  }
+  thinkDefault() { const ti = this.thinkInfo(); return !!(ti && ti.default); }
+  thinkForm() {
+    const ti = this.thinkInfo();
+    if (!ti || this.inkling()) return;
+    const pos = this.$("#pp-pos"), ch = this.effortChoices() || [];
+    pos.closest("label").insertAdjacentHTML("beforebegin",
+      `<label class="muted" title="${t("思考ありで描いて作る(方向・順位づけ・確かめ・配分・応答の確かめを全部同じ描き方で)。外すと思考なしで作る(前の版と同じ)")}"><input type="checkbox" id="pp-think"${this.thinkDefault() ? " checked" : ""}> ${t("思考あり")}</label>`
+      + (ch.length ? `<label class="muted" id="pp-effort-l" title="${t("チャットテンプレートに渡す思考の量(reasoning_effort)。空はテンプレートの既定")}">${t("思考の量")} <select id="pp-effort">${
+        [["", t("テンプレートの既定")], ...ch.map((x) => [x, x])].map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join("")}</select></label>` : ""));
+    pos.closest("label").insertAdjacentHTML("afterend", `<label class="muted" id="pp-pos-re-l" hidden>${t("正規表現")} <input id="pp-pos-re" size="10" spellcheck="false" placeholder="[.!?]"></label>`
+      + `<p class="muted note" id="pp-think-note"></p>`);
+    this.posPicked = false;                       // 位置を自分で選んだか(選んでいなければ、思考ありは answer、なしは last にそろえる)
+    this.$("#pp-think").addEventListener("change", () => this.thinkFields());
+    pos.addEventListener("change", () => { this.posPicked = true; this.$("#pp-pos-re-l").hidden = pos.value !== "after"; });
+    this.thinkFields();
+  }
+  thinkFields() {
+    const box = this.$("#pp-think");
+    if (!box) return;
+    const on = box.checked, pos = this.$("#pp-pos"), cur = pos.value;
+    const opts = on ? [["last", t("質問の最後 = 開いた <think>")], ["answer", t("答えの始まり(</think> の後。思考ありの既定)")], ["response", t("答えのトークン全部")],
+                       ["reasoning", t("思考のトークン全部")], ["after", t("答えの中の一致の直後(正規表現)")]]
+      : [["last", t("質問の最後")], ["response", t("応答(遅い)")]];
+    pos.innerHTML = opts.map(([v, l]) => `<option value="${v}">${l}</option>`).join("");
+    // 自分で選んでいなければ、思考ありは答えの始まり(answer)、なしは質問の最後(last)。選んだ位置は残す(この選択肢に無ければ last)
+    pos.value = !this.posPicked ? (on ? "answer" : "last") : opts.some(([v]) => v === cur) ? cur : "last";
+    pos.closest("label").title = on
+      ? t("方向を作り、射影の値を測る位置(思考ありでは測る位置も同じ)。思考ありの既定は答えの始まり(</think> の後)。質問の最後は、テンプレートが開いた <think> の行(思考が始まる位置。返事を書かせないので速い)。答えの始まり・答えのトークン・思考のトークン・一致の直後は、書き換える前のモデルに返事を書かせてから読む(思考 1024 トークンまで。思考の途中で切れた返事は外す)")
+      : t("方向を作る位置。last = 質問の最後のトークン、response = 応答を書かせてその位置(遅い)");
+    this.$("#pp-pos-re-l").hidden = pos.value !== "after";
+    const ef = this.$("#pp-effort-l");
+    if (ef) ef.hidden = !on;
+    this.$("#pp-think-note").textContent = this.thinkDefault()
+      ? (on ? t("このモデルのテンプレートは既定で思考するので、思考ありで作ります(外すと思考なしで作る。前の版と同じ)") : t("思考なしで作ります(このモデルは既定では思考します)"))
+      : (on ? t("思考ありで作ります(このモデルのテンプレートの既定は思考なし)") : "");
+  }
 
   // Inkling 2: 位置の選択(答えの始まりなど)、使えない欄(止めて選ぶ・質問を分ける・ループの方向・作り済みの方向)を止め、このモデル用の既定を入れる
   inklingForm() {
@@ -423,6 +495,7 @@ export class PipelinePanel {
         if (k === "from_direction") this.setFromDir(pipe && pipe[k] ? String(pipe[k]) : "");
         else setField(this.$(sel), pipe ? pipe[k] : undefined, DEFAULTS[k]);
       }
+      this.setThink(pipe ? pipe.thinking : undefined, pipe ? pipe.reasoning_effort : undefined, this.thinkDefault(), pipe ? pipe.positions : undefined);
       this.rankFields();
     }
     this.$("#pp-go").disabled = !c.spec || c.errors.length > 0;
@@ -451,6 +524,22 @@ export class PipelinePanel {
       sel.appendChild(o);
     }
     sel.value = v || "";
+  }
+
+  // 作り済みの方向を選んだら、「方向を作る位置」と「思考あり」を、その方向を作ったときのものに合わせる(その方向で測るので。
+  // サーバーも、指定が無ければ同じようにする)。合わせたあとで自分で変えれば、下の確かめが理由を出す
+  followFromDir() {
+    const x = (this.dirs || []).find((d) => d.name === this.$("#pp-fromdir").value);
+    if (!x) return;
+    const box = this.$("#pp-think"), pos = this.$("#pp-pos");
+    if (box && this.thinkInfo()) { box.checked = !!x.thinking; this.thinkFields(); }
+    const want = x.positions ? String(x.positions) : null;
+    if (want && [...pos.options].some((o) => o.value === want)) { pos.value = want; this.posPicked = true; }
+    else if (want && want.startsWith("after:") && [...pos.options].some((o) => o.value === "after")) {
+      pos.value = "after"; this.$("#pp-pos-re").value = want.slice(6); this.posPicked = true;
+    }
+    const re = this.$("#pp-pos-re-l");
+    if (re) re.hidden = pos.value !== "after";
   }
 
   // 「作り済みの方向で一括を流す」の確かめ。使えない組み合わせなら理由を出して true(押せなくする)。使えるが知らせがあれば出す
@@ -517,10 +606,21 @@ export class PipelinePanel {
     const hard = num("#pp-hard", 1);
     if (hard === null) { this.status(t("残りやすい質問の数は 1 以上の整数で"), true); return null; }
     const p = { spec: c.spec, max_examples: mx, positions: this.$("#pp-pos").value, hard };
-    if (this.inkling() && p.positions === "after") {                  // Inkling 2: 答えの中の一致の直後
+    const thinkBox = this.$("#pp-think");
+    if (thinkBox) {                                                    // <think> の形のモデル: 思考あり / なし(省かずに送る)と思考の量
+      p.thinking = thinkBox.checked;
+      const ef = this.$("#pp-effort");
+      if (thinkBox.checked && ef && ef.value) p.reasoning_effort = ef.value;
+    }
+    if ((this.inkling() || (thinkBox && thinkBox.checked)) && p.positions === "after") {   // Inkling 2・思考あり: 答えの中の一致の直後
       const re = this.$("#pp-pos-re").value;
       if (!re) { this.status(t("正規表現を入れてください(例 [.!?])"), true); return null; }
       p.positions = `after:${re}`;
+    }
+    if (thinkBox && !this.posPicked) {                                 // 位置を選んでいない: サーバーの既定(思考ありは answer、なしは last)
+      delete p.positions;
+      const sp = c.spec.pipeline;
+      if (sp && typeof sp === "object" && "positions" in sp) { const { positions: _p, ...rest } = sp; p.spec = { ...c.spec, pipeline: rest }; }
     }
     if (this.$("#pp-fresh").checked) p.resume = false;
     const fd = this.$("#pp-fromdir").value;
@@ -713,6 +813,7 @@ export class PipelinePanel {
         const st = d.settings || {};
         // その実行の設定を欄に入れる(rank causal の結果には writes の設定が無いので、それらの欄は既定に戻す)
         for (const [k, sel] of FIELDS) setField(this.$(sel), st[k] === undefined && k === "rank" ? "causal" : st[k], DEFAULTS[k]);
+        this.setThink(st.thinking, st.reasoning_effort, false, st.positions);   // 前の版の結果(記録が無い)は思考なしで作ったもの
         this.rankFields();
         this.$("#pp-text").scrollIntoView({ block: "center" });
       });
@@ -750,6 +851,7 @@ export class PipelinePanel {
         if (r) this.onLoadProj(`${d.name}-n${r.n_heads}`, r.units, d.name);
       });
     }
+    for (const b of out.querySelectorAll("[data-remain]")) b.addEventListener("click", () => this.showRemaining(d, b.dataset.remain, b));
     for (const b of out.querySelectorAll("[data-refine]")) {
       b.addEventListener("click", () => this.runRefine(d.name, +b.dataset.refine, b));
     }
@@ -879,6 +981,44 @@ export class PipelinePanel {
     if (rk) rk.addEventListener("toggle", () => { if (rk.open && !rk.dataset.loaded) this.loadRanking(rk, d); });
   }
   // 「部品の順位を見る」: 保存した順位(.writes.json)の上位を読み、行から足せる表にする
+  // 配分の表の「残り」の数から: その組を当てても射影の値が目標を超えたまま残った A 側の質問の一覧(表のすぐ下に開く。もう一度押すと閉じる)
+  async showRemaining(d, key, btn) {
+    const host = btn.closest(".evx-scroll") || btn.closest("table");
+    let box = host.nextElementSibling && host.nextElementSibling.classList.contains("pp-remain") ? host.nextElementSibling : null;
+    if (box && box.dataset.row === key) { box.remove(); return; }
+    if (!box) { box = document.createElement("div"); box.className = "pp-remain note"; host.after(box); }
+    box.dataset.row = key;
+    box.innerHTML = `<p class="muted">${t("読み込んでいます…")}</p>`;
+    let x;
+    try { x = await getJSON(`/api/pipelines/${encodeURIComponent(d.name)}/remaining?row=${encodeURIComponent(key)}`); } catch (e) {
+      box.innerHTML = `<p class="ng">${esc(e.message)}</p>`; return;
+    }
+    if (this.data !== d || box.dataset.row !== key) return;            // 読む間に別の結果・別の行を開いた
+    const label = key === "s1" ? t("s=1 の組") : t("上限 {n} の組", { n: key });
+    const draw = (only) => {
+      const rows = x.rows.filter((r) => !only || r.remains);
+      const tr = rows.map((r) => `<tr class="${r.remains ? "" : "rnd"}"><td>${r.n}</td><td class="w l">${r.text === null ? `<span class="muted">${t("(質問の文を読めません)")}</span>` : esc(r.text)}</td>
+        <td>${r.base === null ? "—" : fmt(r.base, 2)}</td><td>${fmt(r.value, 2)}</td><td class="${r.remains ? "ng" : "ok"}">${r.remains ? t("残った") : t("下がった")}</td></tr>`).join("");
+      box.innerHTML = `<p><b>${t("{set}: 残った質問 {k} / {n}", { set: label, k: x.remain, n: x.n })}</b>
+        <span class="muted">${t("(L{L} の射影の値が目標 {v} を超えたままの A 側の質問。値の大きい順)", { L: x.score_layer ?? "—", v: fmt(x.threshold, 2) })}</span></p>
+        <p><label><input type="checkbox" class="pp-remain-only"${only ? " checked" : ""}> ${t("残った質問だけ")}</label>
+        <button class="small pp-remain-dl">${t("一覧を JSON で保存")}</button> <button class="small pp-remain-close">${t("閉じる")}</button></p>
+        ${x.has_text ? "" : `<p class="muted">${t("質問の文は、この一括が使った対照集合のファイルが読めないか、流したあとに書き換えられたので、出せません(番号は対照集合の A 側の何問目か)。")}</p>`}
+        ${rows.length ? `<div class="evx-scroll"><table class="evx mono dv-ex pp-remain-t"><thead><tr><th title="${t("対照集合の A 側の何問目か")}">#</th><th class="l">${t("質問")}</th>
+          <th title="${t("何も当てないときの射影の値")}">${t("前")}</th><th title="${t("この組を当てたあとの射影の値")}">${t("後")}</th><th></th></tr></thead><tbody>${tr}</tbody></table></div>`
+          : `<p class="ok">${t("残った質問はありません")}</p>`}`;
+      box.querySelector(".pp-remain-only").addEventListener("change", (ev) => draw(ev.target.checked));
+      box.querySelector(".pp-remain-close").addEventListener("click", () => box.remove());
+      box.querySelector(".pp-remain-dl").addEventListener("click", () => {
+        const blob = new Blob([JSON.stringify({ ...x, rows }, null, 1)], { type: "application/json" });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob); a.download = `${d.name}.remaining-${key}.json`; a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+      });
+    };
+    draw(true);
+  }
+
   async loadRanking(el, d) {
     el.dataset.loaded = "1";
     const body = el.querySelector(".pp-rank-body");
@@ -1024,14 +1164,14 @@ export class PipelinePanel {
         ${nu.direction ? `<p class="note">${t("使った質問: 方向 A {da} / B {db}、測る段 A {ma} / B {mb}(対照集合 A {na} / B {nb} から、側ごとに最大 {mx} 問を等間隔に)", {
           da: nu.direction.A, db: nu.direction.B, ma: nu.measure.A, mb: nu.measure.B, na: nu.total.A, nb: nu.total.B, mx: nu.max_examples ?? "—" })}</p>` : ""}
         ${noteHTML(t("A と B で同じ質問を読ませ、段ごとに MLP が読む入力の平均の差を方向にします(層 6〜17 は 3 回目の段、繰り返しのゲートの後)。部品の射影の基準はその層の最後の段の方向です。組は「最後に混ぜた出力」で A 側の値を下げるように作ります。"), "muted note")}
-        <p class="note mono">positions ${esc(dir.positions || "—")} · ${t("方向を作った例")} A ${nr.A ?? "—"} / B ${nr.B ?? "—"}${
+        <p class="note mono">positions ${esc(dir.positions || "—")}${this.thinkText(d)} · ${t("方向を作った例")} A ${nr.A ?? "—"} / B ${nr.B ?? "—"}${
           (sk.A || sk.B) ? ` · ${t("答えの始まりが無く読めなかった会話")} A ${sk.A || 0} / B ${sk.B || 0}` : ""}</p>
         ${ink.position_kind === "last" ? `<p class="note">${t("このモデルは答えの前に必ず思考を書きます。質問の最後のトークンで作った方向は、思考と答えを書く位置では差が小さくなることがあります。答えの口調や書き方を狙うときは「答えの始まり」か「答えのトークン全部」も試してください")}</p>` : ""}
         <table class="tbl pp-tbl"><tr><th class="l">${t("測る点")}</th><th>A</th><th>B</th><th>A − B</th></tr>${rows}</table></section>`;
     }
     return `<section class="pp-stage"><h4>${t("1. 方向と基準層")}</h4>
       ${noteHTML(t("A と B で同じ質問を読ませ、層ごとに残差の平均の差を方向にします(質問は全部使う)。cohen_d は、A と B の射影の値(残差 · 方向)がどれだけ離れているか。いちばん離れる層を基準層として記録します。"), "muted note")}
-      <p class="note mono">${t("基準層")} <b>L${sc.base_layer ?? "—"}</b> · ${t("cohen_d 最大")} L${sc.best_layer ?? "—"} · positions ${esc(dir.positions || "—")} · ${t("方向を作った例")} A ${nr.A ?? "—"} / B ${nr.B ?? "—"} · ${
+      <p class="note mono">${t("基準層")} <b>L${sc.base_layer ?? "—"}</b> · ${t("cohen_d 最大")} L${sc.best_layer ?? "—"} · positions ${esc(dir.positions || "—")}${this.thinkText(d)} · ${t("方向を作った例")} A ${nr.A ?? "—"} / B ${nr.B ?? "—"} · ${
         t("射影の値を測った例")} A ${(sc.n || {}).A ?? "—"} / B ${(sc.n || {}).B ?? "—"}</p>
       ${dChart(sc.layers, sc.base_layer, sc.best_layer)}
       <p class="muted note">${t("棒 = 層ごとの cohen_d(白 = 基準層、緑 = cohen_d 最大)。棒にマウスを当てると値。")}</p></section>`;
@@ -1103,7 +1243,7 @@ export class PipelinePanel {
           ${refine ? `<button class="small" data-refine="${key}" title="${R ? t("この行の合わせたレシピ(土台 + この組)を当てても元の目標まで下がらない質問だけで、もう一度足す部品を探す(重ねる)。結果は新しい一括の結果(名前 _r1 …)として出る") : t("この組を当てても目標まで下がらない質問(残り)だけで、組を当てたまま方向を作り直し、足す部品を探す。結果は新しい一括の結果(名前 _r1 …)として出る")}"${(R ? c && c.remain_after > 0 : r.remain > 0) ? "" : " disabled"}>${t("残りから追加")}</button>` : ""}
           ${this.setBtn(key, R && !c)}</td>`;
     };
-    const cells = (r) => `<td>${r.remain ?? "—"}${nA ? ` / ${nA}` : ""}</td><td title="${t("A 側の射影の値の最大 {v}", { v: fmt(r.a_max, 2) })}">${fmt(r.a_mean, 2)}</td>
+    const cells = (r, key) => `<td>${remainCell(r, key, nA)}</td><td title="${t("A 側の射影の値の最大 {v}", { v: fmt(r.a_max, 2) })}">${fmt(r.a_mean, 2)}</td>
         <td>${sgn(r.b_side_delta, 2)}</td><td>${fmt(r.b_drift_orth, 3)}</td><td>${r.effect === undefined ? "—" : fmt(r.effect, 2)}</td><td class="${r.reached ? "ok" : "ng"}">${r.reached ? "✓" : "×"}</td>`;
     // 合わせたレシピの数(元の方向・元の目標で。前 = 土台だけ、後 = 合わせたもの)
     const ccells = (c) => {
@@ -1155,13 +1295,13 @@ export class PipelinePanel {
     const s1rec = R && refineNew(d) && !!(combinedRow(d, "s1") || {}).recommended;
     const s1c = R ? combinedRow(d, "s1") : null, s1mr = R ? !!(s1c || {}).most_reduced : !!(a.s1 || {}).most_reduced;
     const s1 = a.s1 ? `<tr class="pp-s1${s1rec ? " rec" : ""}${s1mr ? " mr" : ""}"><td>s=1${recBadge(s1rec)}${mrBadge(s1mr, rowBroke(a.s1, s1c))}</td>${unitsCell("s1", a.s1, `<div class="muted note">${kinds(a.s1.kinds)} · ${t("倍率を上げる前(取り除くだけ)")}</div>${R ? "" : hoNote(a.s1) + exitNote(a.s1)}`)}
-        <td>1 / 1 / 1</td>${R ? ccells(combinedRow(d, "s1")) : cells(a.s1)}${btns("s1", a.s1, false)}</tr>` : "";
+        <td>1 / 1 / 1</td>${R ? ccells(combinedRow(d, "s1")) : cells(a.s1, "s1")}${btns("s1", a.s1, false)}</tr>` : "";
     const cmp = s1 + (a.table || []).slice().sort((x, y) => y.n_heads - x.n_heads).map((r) => {
       if (r.skipped) return `<tr><td>${r.n_heads}</td><td class="excl" colspan="8">${esc(r.skipped)}</td></tr>`;
       const rec = R && refineNew(d) ? !!(combinedRow(d, r.n_heads) || {}).recommended : r.recommended;
       const rc = R ? combinedRow(d, r.n_heads) : null, mr = R ? !!(rc || {}).most_reduced : !!r.most_reduced;
       return `<tr class="${[rec && "rec", mr && "mr"].filter(Boolean).join(" ")}" data-n="${r.n_heads}"><td>${r.n_heads}${recBadge(rec)}${mrBadge(mr, rowBroke(r, rc))}</td>${unitsCell(r.n_heads, r, `${r.replies_break ? `<div class="note ng">${t("応答での確かめで応答が壊れた(推さない)")}</div>` : ""}<div class="muted note">${kinds(r.kinds)}</div>${R ? "" : hoNote(r) + exitNote(r)}${steps(r)}${probesHTML(r)}`)}
-        <td>${fmt(r.s_max, 2)} / ${fmt(r.s_median, 2)} / ${fmt(r.s_min ?? Math.min(...(r.heads || []).map((h) => h.s)), 2)}<div class="muted note">${esc(stop[r.stop] || r.stop || "")}</div>${R ? `<div class="muted note">${t("足した組の強さ(土台はそのまま)")}</div>` : ""}</td>${R ? ccells(combinedRow(d, r.n_heads)) : cells(r)}${btns(r.n_heads, r, true)}</tr>`;
+        <td>${fmt(r.s_max, 2)} / ${fmt(r.s_median, 2)} / ${fmt(r.s_min ?? Math.min(...(r.heads || []).map((h) => h.s)), 2)}<div class="muted note">${esc(stop[r.stop] || r.stop || "")}</div>${R ? `<div class="muted note">${t("足した組の強さ(土台はそのまま)")}</div>` : ""}</td>${R ? ccells(combinedRow(d, r.n_heads)) : cells(r, r.n_heads)}${btns(r.n_heads, r, true)}</tr>`;
     }).join("");
     const ck = d.check || (R && R.check);
     const cell = (x) => (x.match_finished !== null && x.match_finished !== undefined ? `${x.match_finished}/${x.finished}` : `${x.finished}/${x.n}`);
@@ -1274,7 +1414,7 @@ export class PipelinePanel {
       const rec = R && refineNew(d) ? !!(c || {}).recommended : r.recommended;
       const mr = R ? !!(c || {}).most_reduced : !!r.most_reduced;
       return `<tr class="${[rec && "rec", mr && "mr"].filter(Boolean).join(" ")}" data-n="${r.n_heads}"><td>${r.n_heads}${recBadge(rec)}${mrBadge(mr, rowBroke(r, R ? c : null))}</td><td class="units">${R ? verdictNote(c) : ""}${R && c ? `<div class="pp-base">${t("土台 {n} 個(元の組{k})", { n: nb, k: (R.round || 1) > 1 ? t(" + {r}の追加", { r: roundsUpTo(R.round - 1) }) : "" })}</div><div class="pp-added">` : ""}${chips}${R && c ? "</div>" : ""}</td>
-        <td>${fmt(r.s_max, 2)}</td><td>${r.remain ?? "—"}${nA ? ` / ${nA}` : ""}</td><td>${fmt(r.a_max, 2)}</td><td>${fmt(r.a_mean, 2)}</td><td>${sgn(r.b_side_delta, 2)}</td><td>${fmt(r.b_drift_orth, 3)}</td>
+        <td>${fmt(r.s_max, 2)}</td><td>${remainCell(r, r.n_heads, nA)}</td><td>${fmt(r.a_max, 2)}</td><td>${fmt(r.a_mean, 2)}</td><td>${sgn(r.b_side_delta, 2)}</td><td>${fmt(r.b_drift_orth, 3)}</td>
         <td class="${r.reached ? "ok" : "ng"}">${r.reached ? "✓" : "×"}</td>
         <td class="l">${c ? `<div class="note">${t("元の組と合わせると(元の方向・元の目標で): 残り {a} → {b} 問 · A 平均 {ma} → {mb} · B Δ {bd} · B ⊥ {c}", { a: c.remain_before, b: c.remain_after, ma: fmt(c.a_mean_before, 2), mb: fmt(c.a_mean_after, 2), bd: sgn(c.b_delta, 2), c: fmt(c.b_drift_orth, 3) })}</div>` : R ? `<div class="note ng">${t("この行には土台と合わせたレシピがありません")}</div>` : ""}
           <button class="small" data-load="${r.n_heads}" title="${R ? t("土台(元の組とそれまでの回の追加)とこの組を合わせたユニットで今のレシピを置き換える(この組は土台を当てた状態で探したので、単独では使わない)") : t("この組(proj のユニット)で今のレシピを置き換える")}"${off}>${R ? t("元の組と合わせてレシピを置き換える") : t("レシピを置き換える")}</button>
