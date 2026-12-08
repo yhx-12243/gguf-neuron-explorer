@@ -311,7 +311,7 @@ def writer_sums_vresult(session):
              + ("" if r["ok"] else f" — {r['why']}") for r in res["layers"]]
     src = {"real": "经实测确认的名称", "graph": "仅根据计算图编写的名称"}.get(res.get("checked"), "")
     return VResult("V27", title, "pass" if res["ok"] else "fail",
-                   f"{src}。相対誤差(中央値 / 最大): " + "; ".join(parts), res)
+                   f"{src}。相对误差（中位数 / 最大值）：" + "; ".join(parts), res)
 
 
 # --- 補正つきの射影(v0.9.0 B2)-------------------------------------------------------------------------

@@ -512,7 +512,7 @@ class Session:
             from .nwrite import nw_plan
             # 形だけを確かめる(kscale auto・remove の大きさは、ここでは測らない。当てるとき・書き出すときに測る)
             nw_plan(self.weights, r, self._key_of, self.direction_set,
-                    lambda L, up: {"block_max_median": 1.0, "m": 1.0, "b_up": 0.0, "uh_q90": 1.0})
+                    lambda L, up: {"block_max_median": 1.0, "m": 1.0, "b_up": 0.0, "uh_q90": 1.0}, self.nw_map)
         if r.when != "all":                                         # レビュー P3: LoRA は位置で切り替えられない
             lora_kinds = [k for k, us in (("keyed", r.keyed_units), ("gain", r.gain_units), ("proj", r.proj_units),
                                           ("nw", r.nw_units)) if us]
@@ -980,7 +980,7 @@ class Session:
         nr = recipe.like([u for u in recipe.nw_units if u.k])
         if not nr.units:
             raise GneError("BAD_RECIPE", "没有 nw 单元（α 不为 0。例 --unit 11:N2045:nw:a1@NAME#KEY）")
-        rows = nw_plan(self.weights, nr, self._key_of, self.direction_set, self.nw_stats)
+        rows = nw_plan(self.weights, nr, self._key_of, self.direction_set, self.nw_stats, self.nw_map)
         tens = nw_tensors(self.weights, rows)
         d = self.store.key_dir(self.meta.model_id) / "lora"
         d.mkdir(parents=True, exist_ok=True)
@@ -1000,7 +1000,7 @@ class Session:
         r = recipe if isinstance(recipe, Recipe) else self.recipe(path=self.recipe_path(recipe))
         others = sorted({u.mode for u in r.units if u.mode != "nw"})
         rep = export_nw_lora(self.weights, r, out, self._key_of, self.direction_set, strip_meta=strip_meta, name=name,
-                             stats_of=self.nw_stats)
+                             stats_of=self.nw_stats, map_of=self.nw_map)
         if others or r.ablate is not None:
             self.warn(f"此文件只包含 nw 单元（配方的其他干预 {'、'.join(others + (['ablate'] if r.ablate else []))} 不会写入。"
                       "若要和 proj、keyed、gain 合并为一个 LoRA，请使用 gne headproj export）")
@@ -1010,6 +1010,27 @@ class Session:
         """層の活性・残差の大きさ(中立の文で測る。kscale auto と成分を取り除く形が使う。gne/nwrite.layer_stats)。"""
         from .nwrite import layer_stats
         return layer_stats(self, int(layer), up_dir)
+
+    def nw_map(self, name: str):
+        """FiSH+ の写像(<root>/keys/<model_id>/maps/<名前>.npz。gne/fishplus.MapSet)。"""
+        from .fishplus import load_map
+        return load_map(self, str(name))
+
+    def nw_maps(self) -> list[dict]:
+        """保存してある FiSH+ の写像の一覧(gne nw maps)。"""
+        from .fishplus import list_maps
+        return list_maps(self)
+
+    def nw_map_build(self, contrast: str | Path, **kw) -> dict:
+        """FiSH+ の写像を作る(gne nw map): 指示つきの返事を読み、場面の鍵と、MLP の入力から書くベクトルへの写像を解いて保存する。"""
+        from .fishplus import build_map
+        return build_map(self, str(contrast), **kw)
+
+    def nw_map_check(self, recipe: Recipe | str | Path, contrast: str | Path, **kw) -> dict:
+        """FiSH+ の写像のユニットを当てて、作成に使っていない質問で測る(gne nw map-check)。"""
+        from .fishplus import check_map
+        r = recipe if isinstance(recipe, Recipe) else self.recipe(path=self.recipe_path(recipe))
+        return check_map(self, r, str(contrast), **kw)
 
     def nw_neurons(self, layers, **kw) -> dict:
         """各ニューロンのふだんの働きを測り、働きの小さい順の表を返す(gne nw neurons)。"""
@@ -1158,7 +1179,8 @@ class Session:
             from .nwrite import nw_meta, nw_plan, nw_tensors
             if into is not None:
                 raise GneError("BAD_ARGS", "nw 单元不能与 --into 一起导出（需要从应用目标模型读取要替换的原始行、列）")
-            nrows = nw_plan(W, recipe.like([u for u in recipe.nw_units if u.k]), self._key_of, self.direction_set, self.nw_stats)
+            nrows = nw_plan(W, recipe.like([u for u in recipe.nw_units if u.k]), self._key_of, self.direction_set, self.nw_stats,
+                            self.nw_map)
             clash = sorted({u.layer for u in recipe.gain_units if u.kind == "neuron"} & {r["layer"] for r in nrows})
             if clash:
                 raise GneError("BAD_RECIPE", f"层 {', '.join(map(str, clash))} 同时存在神经元 gain 和 nw（两者都会修改 ffn_up，"
@@ -1869,7 +1891,7 @@ class Session:
             return bad("grammar", e)
         if u.mode in ("proj", "keyed", "nw") and not (u.direction or default_direction):
             return bad("no_direction")
-        if u.mode in ("keyed", "nw") and not (u.key or default_key):
+        if u.mode in ("keyed", "nw") and u.kind != "map" and not (u.key or default_key):
             return bad("no_key")
         ink = self.weights.inkling
         n_layers = ink.n_stored if ink is not None else self.weights.n_main
@@ -1901,6 +1923,12 @@ class Session:
         dname = u.direction or (default_direction if u.mode in ("proj", "keyed", "nw") else None)
         if u.kind == "direction" and u.direction:
             dname = u.direction
+        if u.kind == "map":                             # FiSH+: direction は写像の名前
+            try:
+                self.nw_map(u.direction)
+            except GneError as e:
+                return bad("no_such_map", e, name=u.direction)
+            dname = None
         if dname:
             try:
                 self.direction_set(dname)

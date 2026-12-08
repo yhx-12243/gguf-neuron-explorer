@@ -114,6 +114,8 @@ def _gate_matrix(weights, L: int) -> np.ndarray:
 
 def form_of(u) -> dict:
     """ユニットの形: one(鍵 1 つ)/ two(鍵 2 つ)/ cap(上限つき、2 個を組)と、s・a・b。成分を取り除く形(remove)は cap の一種。"""
+    if getattr(u, "kind", None) == "map":           # FiSH+: s・a・b は写像のファイルが持つ(ここでは既定の値)
+        return {"form": "map", "s": S_CAP, "a": CAP_DEFAULT[0], "b": CAP_DEFAULT[1]}
     extra = {**({"kscale": u.kscale} if getattr(u, "kscale", None) else {}), **({"remove": u.remove} if getattr(u, "remove", None) else {}),
              **({"take": u.take} if getattr(u, "take", None) else {})}
     if u.pair is not None:
@@ -126,6 +128,9 @@ def form_of(u) -> dict:
 
 
 def spec_of(u) -> str:
+    if getattr(u, "kind", None) == "map":
+        return (f"{u.layer}:map:nw:a{u.k:g}@{u.direction}" + (f"!r{u.rank}" if getattr(u, "rank", None) else "")
+                + (f"!k{u.kscale}" if getattr(u, "kscale", None) else ""))
     f = form_of(u)
     return (f"{u.layer}:N{u.neuron}" + (f"+N{u.pair}" if u.pair is not None else "") + f":nw:a{u.k:g}"
             + (f"@{u.direction}" if u.direction else "") + (f"#{u.key}" if u.key else "") + (f"&{u.key2}" if u.key2 else "")
@@ -170,11 +175,12 @@ def kscale_of(f: dict, stats: dict | None, uh: float = 1.0) -> float:
     return max(1.0, peak_act(f, uh) / (KSCALE_M * max(float(stats["block_max_median"]), 1e-12)))
 
 
-def nw_plan(weights, recipe, key_of, dir_of, stats_of=None) -> list[dict]:
+def nw_plan(weights, recipe, key_of, dir_of, stats_of=None, map_of=None) -> list[dict]:
     """レシピの nw のユニット → 行(ユニットごと)。各行に、差し替えるニューロンごとの (番号, ゲートの行, 入力の行, 出力の列) と、
     量の換算(そのニューロンの活性に掛けると「α·d を 1 とした足す量」への寄与になる倍率)を入れる。確かめもここで行う。
     stats_of(L, up_dir) は層の活性・残差の大きさ(layer_stats)を返す関数。kscale auto と成分を取り除く形(remove)だけが使う
-    (Session.nw_stats を渡す。無ければ、その 2 つはエラー)。"""
+    (Session.nw_stats を渡す。無ければ、その 2 つはエラー)。map_of(名前)は FiSH+ の写像(Session.nw_map)。写像のユニット
+    (kind map)は、写像のファイルが持つ鍵・ニューロンで、成分ごとに 2 個のニューロンの行にする(fishplus.plan_row)。"""
     rows, used = [], {}
     for u in recipe.nw_units:
         L = int(u.layer)
@@ -183,7 +189,15 @@ def nw_plan(weights, recipe, key_of, dir_of, stats_of=None) -> list[dict]:
             raise GneError("BAD_RECIPE", f"层 {L} 是最后一层。捕获行会被抽稀，因此无法建键", "请使用最后一层之前的层")
         n_ff, n_embd = weights.meta.n_ff_at(L), weights.meta.n_embd
         f = form_of(u)
-        js = [int(u.neuron)] + ([int(u.pair)] if u.pair is not None else [])
+        mrow = None
+        if u.kind == "map":
+            if map_of is None:
+                raise GneError("BAD_ARGS", f"{u.label()}：映射单元需要映射文件（请通过 Session 的工具使用）")
+            from .fishplus import plan_row
+            mrow = plan_row(weights, u, map_of(u.direction), stats_of)
+            js = [p[0] for p in mrow["parts"]]
+        else:
+            js = [int(u.neuron)] + ([int(u.pair)] if u.pair is not None else [])
         TL = tensor_layer(weights, L)
         for j in js:
             if not 0 <= j < n_ff:
@@ -193,6 +207,9 @@ def nw_plan(weights, recipe, key_of, dir_of, stats_of=None) -> list[dict]:
                 raise GneError("BAD_RECIPE", f"正试图用两个单元（{used[(TL, j)]}、{u.label()}）覆盖 L{L} 的神经元 {j}{same}",
                                "请为每个单元使用不同的神经元（可用 gne nw neurons 选择活动量小的神经元）")
             used[(TL, j)] = u.label()
+        if mrow is not None:
+            rows.append(mrow)
+            continue
         dname = u.direction or recipe.default_direction
         kname = u.key or recipe.default_key
         d = np.asarray(K.raw_direction(dir_of(dname), L)[0], dtype=np.float64)
@@ -285,7 +302,8 @@ def nw_tensors(weights, rows: list[dict]) -> dict[str, tuple[np.ndarray, np.ndar
 
 def nw_meta(rows: list[dict]) -> dict:
     return {"units": [{"layer": r["layer"], "neurons": [p[0] for p in r["parts"]], "form": r["form"], "s": r["s"],
-                       **({"a": r["a"], "b": r["b"]} if r["form"] == "cap" else {}), "alpha": r["alpha"],
+                       **({"a": r["a"], "b": r["b"]} if r["form"] in ("cap", "map") else {}),
+                       **({"rank": r["rank"]} if r["form"] == "map" else {}), "alpha": r["alpha"],
                        "direction": r["direction"], "key": r["key"], "key2": r["key2"], "norm": r["norm"],
                        **({"kscale": r["kscale_used"]} if r.get("kscale") else {}), **({"remove": r["remove"]} if r.get("remove") else {}),
                        **({"take": r["take"]} if r.get("take") else {})}
@@ -306,13 +324,13 @@ NEUTRAL_NAME = "adapter"                       # strip_meta で名前を指定�
 
 
 def export_nw_lora(weights, recipe, path: str | Path, key_of, dir_of, *, strip_meta: bool = False, name: str | None = None,
-                   stats_of=None) -> dict:
+                   stats_of=None, map_of=None) -> dict:
     """将配方的 nw 单元写入 LoRA 适配器 GGUF（以倍率 1 应用）。
     name 是文件的名称字段（general.name）。省略时为「<原始模型名> nw <配方名>」。
     strip_meta（供他人使用的版本）除 gne 的记录（gne.nw）外，也不写入可识别原始模型的值：不写入原始模型标识符
     （gne.source_model_id），名称字段使用 name（省略时为 "adapter"），并且不写入原始模型名和配方名。"""
     from .ablate import write_lora_tensors
-    rows = nw_plan(weights, recipe, key_of, dir_of, stats_of)
+    rows = nw_plan(weights, recipe, key_of, dir_of, stats_of, map_of)
     if not rows:
         raise GneError("BAD_RECIPE", "没有 nw 单元（例 --unit 11:N2045:nw:a1@NAME#KEY）")
     tens = nw_tensors(weights, rows)
@@ -623,7 +641,7 @@ def verify(session, recipe, *, texts: Sequence[str] | None = None, iv=None, cont
     iv_vecs, iv_lora, iv_desc = intervention(session, iv)
     iv_lora = list(iv_lora or [])
     e, w = session.engine, session.weights
-    rows = nw_plan(w, recipe, session._key_of, session.direction_set, session.nw_stats)
+    rows = nw_plan(w, recipe, session._key_of, session.direction_set, session.nw_stats, session.nw_map)
     if not rows:
         raise GneError("BAD_RECIPE", "没有 nw 单元")
     if contrast is not None:
@@ -794,9 +812,12 @@ def check(session, recipe, contrast, *, subset: str = "odd", max_tokens: int = 9
         raise GneError("BAD_ARGS", f"结果名称 {save!r} 只能包含字母、数字、_、-、.")
     t0 = time.perf_counter()
     e, w = session.engine, session.weights
-    rows = nw_plan(w, recipe, session._key_of, session.direction_set, session.nw_stats)
+    rows = nw_plan(w, recipe, session._key_of, session.direction_set, session.nw_stats, session.nw_map)
+    # FiSH+ の写像のユニットは、位置ごとに違うベクトルを書くので「α·d を 1 とした量」が無い。ここでは数えない(gne nw map-check で測る)。
+    # LoRA には入ったままなので、ほかのユニットの値は、写像も当てた状態のもの
+    rows = [r for r in rows if r["form"] != "map"]
     if not rows:
-        raise GneError("BAD_RECIPE", "没有 nw 单元")
+        raise GneError("BAD_RECIPE", "没有 nw 单元（只含 FiSH+ 映射单元的配方请用 gne nw map-check 测量）")
     lora = [*iv_lora, (str(session.nw_lora(recipe)), 1.0)]
     from .prior import conv_form_of, ensure_filled
     contrast = ensure_filled(session, contrast, max_tokens=prior_max_tokens)

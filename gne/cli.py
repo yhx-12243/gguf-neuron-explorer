@@ -3735,7 +3735,7 @@ def _by_layer_lines(al: dict) -> list[str]:
     out = ["各测量层的投影值（A 侧平均，应用前 → 应用后。括号内为 B 侧平均）："]
     out.append("   无干预： " + "  ".join(f"L{L} {base[L]['A']:+.2f}({base[L]['B']:+.2f})" for L in Ls))
     for r in rows:
-        out.append(f"   {r['n_heads']} 個: " + "  ".join(
+        out.append(f"   {r['n_heads']} 个：" + "  ".join(
             f"L{L} {base[L]['A']:+.2f}→{r['by_layer'][L]['A']:+.2f}({r['by_layer'][L]['B']:+.2f})" for L in Ls if L in r["by_layer"]))
     return out
 
@@ -4306,7 +4306,8 @@ def nw_verify(c: Common, holder: dict, recipe: Optional[Path] = _RECIPE, unit: O
                     n_prompts=n_prompts, max_tokens=max_tokens)
     lines = []
     for x in d["layers"]:
-        lines.append(f"L{x['layer']} N{','.join(map(str, x['neurons']))}: 门控误差 {x['gate_err']:.2e}、输入误差 {x['up_err']:.2e}、激活误差 {x['act_err']:.1e}、"
+        ns = ",".join(map(str, x["neurons"][:8])) + (f"，…（共 {len(x['neurons'])} 个）" if len(x["neurons"]) > 8 else "")
+        lines.append(f"L{x['layer']} N{ns}: 门控误差 {x['gate_err']:.2e}、输入误差 {x['up_err']:.2e}、激活误差 {x['act_err']:.1e}、"
                      f"其他神经元的变化 {x['others_changed_max']:.1e}、输出变化的相对误差(中位数){x['out_rel_err_median']:.2e}、"
                      f"激活值最大值 {x['act_max']:.3g}（各块最大值的中位数 {x['block_max_median']:.3g}）、倍率 k "
                      + "、".join(f"{v:.3g}" for v in x["kscale"].values()) + f"  {'○' if x['ok'] else '×'}")
@@ -4533,10 +4534,117 @@ def nw_export(c: Common, holder: dict, recipe: Optional[Path] = _RECIPE, unit: O
     lines = [f"{d['path']}({d['bytes'] / 1e6:.2f} MB、LoRA、名称字段 {d['general_name']!r}"
              + ("，不包含 gne 记录、原始模型名或标识符" if d.get("strip_meta") else "") + ")"]
     for x in d["nw"]:
+        if x["form"] == "map":                         # FiSH+ の写像: ニューロンは数だけ出す
+            lines.append(f"  L{x['layer']} 映射 {x['direction']}：秩 {x['rank']}（神经元 {len(x['neurons'])} 个）、s {x['s']:g}、"
+                         f"阈值 {x['a']:g}-{x['b']:g}、α {x['alpha']:+g}")
+            continue
         lines.append(f"  L{x['layer']} N{','.join(map(str, x['neurons']))}: {x['form']}、s {x['s']:g}、α {x['alpha']:+g}、方向 {x['direction']}、键 {x['key']}"
                      + (f" & {x['key2']}" if x["key2"] else "") + f"、在键有反应的位置 |α|‖d‖ = {x['norm']:.2f}")
     lines.append("在 llama.cpp 中用 --lora <此文件> 应用(倍率 1)。")
     return d, "\n".join(lines), 0
+
+
+def _pct(v) -> str:
+    return "—" if v is None else f"{v * 100:.1f}%"
+
+
+def _num(v, fmt=".3f") -> str:
+    return "—" if v is None else format(v, fmt)
+
+
+@gne_command(nw_app, "map", "nw map")
+def nw_map(c: Common, holder: dict,
+           contrast: Path = typer.Option(..., "--contrast", help="对照集（system_a = 生成示范回复的指令、user_prompts = 问题、dont_touch = 不希望写入的场景的问题组）"),
+           layers: str = typer.Option(..., "--layers", help="构建映射的层（例如 12 或 8,12,16。逐层求解并列出预估表）"),
+           name: Optional[str] = typer.Option(None, "--name", help="映射名称（默认 <对照集 name>_map）"),
+           rank: int = typer.Option(256, "--rank", help="保存的秩上限（每个分量 2 个神经元。使用的秩可用单元的 !rR 减少）"),
+           subset: str = typer.Option("even", "--subset", help="用于构建的问题：even（默认。其余用于预估表和 map-check）/ odd / all"),
+           max_tokens: int = typer.Option(64, "--max-tokens", help="示范回复和 dont_touch 回复的长度"),
+           rise: float = typer.Option(0.2, "--rise", help="关键位置：在指令下，示范 token 的概率上升超过此值的位置"),
+           top_p: float = typer.Option(0.3, "--top-p", help="关键位置：在指令下最可能的 token 发生变化，且其概率大于此值的位置"),
+           keep_rest: float = typer.Option(0.3, "--keep-rest", help="非关键示范位置中，作为值为 0 的行保留下来的比例"),
+           first_weight: float = typer.Option(3.0, "--first-weight", help="每条回复中，第一个关键位置的权重"),
+           key_ridge: float = typer.Option(0.1, "--key-ridge", help="场景键和近似返回 1 的键的岭回归强度"),
+           map_ridge: float = typer.Option(0.3, "--map-ridge", help="映射的岭回归强度"),
+           cap: str = typer.Option("0.4-0.8", "--cap", help="门控阈值 a-b（场景键输出在 a 处几乎关闭，在 b 处几乎打开）"),
+           s: float = typer.Option(16.0, "--s", help="门控倍率"),
+           neurons: Optional[str] = typer.Option(None, "--neurons", help="要覆盖的神经元（JSON。层 → 编号列表，秩 × 2 个）。省略时，按与 gne nw neurons 相同的测法，从活跃度最小的开始取"),
+           thinking: Optional[bool] = typer.Option(None, "--thinking/--no-thinking", help="回复带思考 / 不带思考生成（省略则使用模型默认值）"),
+           prior_max_tokens: Optional[int] = typer.Option(None, "--prior-max-tokens", help=_PRIOR_MT)):
+    """FiSH+ の写像を作る(docs/fish-plus.md)。指示(system_a)つきのモデル自身の返事を、指示あり・なしで読み、返事の位置ごとに
+    「MLP の入力 → 層の出口の残差の差」を集めて、場面の鍵(リッジ回帰)と、書くベクトルを作る写像(リッジ回帰 → 特異値分解)を解く。
+    学習(誤差逆伝播)は使わない。結果は層ごとの見込みの表。使う層・階数・強さは、gne nw map-check で当てて測って決める。"""
+    import re as _re
+    m = _re.fullmatch(r"([\d.]+)-([\d.]+)", cap.strip())
+    if not m:
+        raise GneError("BAD_ARGS", f"--cap 需要 a-b 的形式（例如 0.4-0.8。{cap!r}）")
+    try:
+        nj = None if neurons is None else {int(k): v for k, v in json.loads(neurons).items()}
+    except (ValueError, AttributeError) as e:
+        raise GneError("BAD_ARGS", f"无法把 --neurons 读作 JSON（{e}）", '示例 --neurons \'{"12": [5, 9, 20, 31]}\'') from e
+    s_ = holder["session"] = c.session()
+    d = s_.nw_map_build(contrast, layers=parse_layers(layers), name=name, rank=rank, subset=subset, max_tokens=max_tokens, rise=rise,
+                        top_p=top_p, keep_rest=keep_rest, first_weight=first_weight, key_ridge=key_ridge, map_ridge=map_ridge,
+                        cap=(float(m.group(1)), float(m.group(2))), s=s, neurons=nj, thinking=thinking, seed=c.seed or 0,
+                        prior_max_tokens=prior_max_tokens, progress=s_.progress)
+    lines = [f"映射 {d['name']} → {d['path']}",
+             f"用于构建的问题 {d['questions_fit']}（留作验证的问题 {d['questions_held_out']}）、不希望写入的场景的回复 {d['background_fit']}"
+             f"（验证用 {d['background_held_out']}）、关键位置 {d['decisive']} / 回复位置 {d['positions']}"
+             + (f"、无法读取的问题 {len(d['skipped'])}" if d["skipped"] else ""),
+             f"要覆盖的神经元：{'传入的编号' if d['neurons_from'] == 'given' else '按活跃度从小到大'}"]
+    for row in d["layers"]:
+        st = row.get("held_out") or row["fit"]
+        which = "验证用问题" if row.get("held_out") else "用于构建的问题（偏乐观的值）"
+        lines.append(f"L{row['layer']}（秩 {row['rank']}，{which}上的预估）：关键位置中门控打开的比例 {_pct(st['gate_open_decisive'])}、"
+                     f"背景位置中门控打开的比例 {_pct(st['gate_open_background'])}、近似返回 1 的键 {_num(st['one_mean'])} ± {_num(st['one_sd'])}")
+        for r in st["ranks"]:
+            lines.append(f"    秩 {r['rank']:>4}（神经元 {r['units']:>4}）：方向一致度 {_num(r.get('cos'))}、写入大小 {_num(r.get('size'))}、"
+                         f"向背景写入的大小 {_num(r.get('background_size'), '.4f')}")
+        lines.append(f"    单元：{row['unit']}（若要减少秩，在后面加 !rR）")
+    lines += ["预估仅根据读取到的行计算。请用 gne nw map-check --unit … --contrast … 应用并实测。"]
+    return d, "\n".join(lines), 0
+
+
+@gne_command(nw_app, "map-check", "nw map-check")
+def nw_map_check(c: Common, holder: dict, recipe: Optional[Path] = _RECIPE, unit: Optional[list[str]] = _UNIT,
+                 contrast: Path = typer.Option(..., "--contrast", help="构建映射所用的对照集"),
+                 subset: str = typer.Option("odd", "--subset", help="要测量的问题：odd（默认。构建用 even 时，使用未用过的一侧）/ even / all"),
+                 max_tokens: Optional[int] = typer.Option(None, "--max-tokens", help="示范回复的长度（默认使用构建映射时的值）"),
+                 replies: int = typer.Option(4, "--replies", help="读取并确认的回复数量（来自目标场景和 dont_touch）。0 表示不生成"),
+                 reply_tokens: int = typer.Option(64, "--reply-tokens", help="读取并确认的回复长度"),
+                 thinking: Optional[bool] = typer.Option(None, "--thinking/--no-thinking", help="回复带思考 / 不带思考生成（省略则使用模型默认值）"),
+                 prior_max_tokens: Optional[int] = typer.Option(None, "--prior-max-tokens", help=_PRIOR_MT)):
+    """FiSH+ の写像のユニットを当てて測る。作成に使っていない質問で、決め手の位置のいちばん確からしいトークンが教えるトークンになった
+    割合、dont_touch の返事でいちばん確からしいトークンが変わった割合、層の出口の残差の変化と教える値の向きの一致・倍率を出し、
+    当てた返事を数件並べる。"""
+    s = holder["session"] = c.session()
+    r = s.recipe(units=unit, path=recipe)
+    d = s.nw_map_check(r, contrast, subset=subset, max_tokens=max_tokens, replies=replies, reply_tokens=reply_tokens, thinking=thinking,
+                       prior_max_tokens=prior_max_tokens, progress=s.progress)
+    lines = [f"单元：{'、'.join(d['units'])}（测量的问题 {d['questions']}，关键位置 {d['decisive']} / {d['positions']}）",
+             f"关键位置上，最可能的 token 成为示范 token 的比例：{_pct(d['taught_top1'])}（应用前 {_pct(d['taught_top1_base'])}）",
+             f"dont_touch 的回复中，最可能的 token 发生变化的位置比例：{_pct(d['background_flip'])}（{d['background_positions']} 个位置）"]
+    for g, x in d["groups"].items():
+        lines.append(f"    {g}：问题 {x['questions']}、变化位置 {_pct(x['flip_share'])}、残差变化大小 {_num(x['change_size'], '.4f')}")
+    lines.append(f"层 {d['measured_layer']} 出口的残差变化与示范值：方向一致度 {_num(d['cos'])}、与示范值匹配的倍率 {_num(d['scale_to_match'])}")
+    for x in d["replies"]:
+        lines.append(f"[{x['group']}] {x['q'][:80]}")
+        lines.append(f"    应用后的回复：{x['reply'][:200]!r}")
+        lines.append(f"    应用前：      {x['base'][:200]!r}")
+        if "taught" in x:
+            lines.append(f"    示范回复：    {x['taught'][:200]!r}")
+    lines += d["notes"]
+    return d, "\n".join(lines), 0
+
+
+@gne_command(nw_app, "maps", "nw maps")
+def nw_maps(c: Common, holder: dict):
+    """保存してある FiSH+ の写像の一覧。"""
+    s = holder["session"] = c.session()
+    rows = s.nw_maps()
+    lines = [f"{x['name']}: " + ("无法读取（" + x["error"] + "）" if "error" in x else
+                                 "、".join(f"L{y['layer']} 秩 {y['rank']}" for y in x["layers"]) + f"、对照集 {x['contrast']}") for x in rows]
+    return {"maps": rows}, "\n".join(lines) or "没有映射（用 gne nw map 构建）", 0
 
 
 @gne_command(heads_app, "geometry", "heads geometry")

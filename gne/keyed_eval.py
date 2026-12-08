@@ -429,7 +429,7 @@ class KeyedMetrics:
             units += [Unit(k.layer, int(i), 0.0, mode="gain", k=1.0 + self.sign) for i in order[:n]]
         per = {L: sum(u.layer == L for u in units) for L in sorted(seen)}
         return units, ("对每个 keyed 层，在写入位置向 r̂ 写入贡献较大的神经元（"
-                       + "、".join(f"L{L} {c} 個" for L, c in per.items()) + f")，按 k = 1 {'+' if self.sign > 0 else '−'} β 倍")
+                       + "、".join(f"L{L} {c} 个" for L, c in per.items()) + f")，按 k = 1 {'+' if self.sign > 0 else '−'} β 倍")
 
     def _proj_units(self, s: float) -> tuple[list[Unit] | None, str]:
         """proj の対照: keyed の層の全ヘッドの r̂ 成分を s 倍ぶん引く(s = −1 で 2 倍に強める)。"""

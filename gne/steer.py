@@ -44,7 +44,7 @@ class Unit:
     layer: int
     neuron: int | None
     dose: float
-    kind: Literal["neuron", "random", "direction", "head", "expert_neuron", "expert", "shared", "ffn", "attn"] = "neuron"
+    kind: Literal["neuron", "random", "direction", "head", "expert_neuron", "expert", "shared", "ffn", "attn", "map"] = "neuron"
     seed: int | None = None          # random 用
     mode: Literal["add", "gain", "query", "route", "proj", "keyed", "nw"] = "add"   # nw = ニューロンを計算した重みで上書きする(docs/fish.md)。§6.16: add = 活性に定数を足す(dose)、gain = 出力を k 倍、query = ヘッドの条件付きクエリ操作、route = 専門家のルーターバイアスに dose を足す(CHANGE-05)、proj = ヘッドの書き込みの方向成分だけを s 倍ぶん引く(CHANGE-06)、keyed = 入力活性に鍵が反応するときだけ方向を α 倍で書き込む(CHANGE-07)
     k: float | None = None           # gain の倍率(0 で消去、負で反転)。proj では強さ s(YAML は s)、keyed では α(YAML は alpha)
@@ -68,12 +68,19 @@ class Unit:
     remove: str | None = None
     # take = 取り除く量を当てる鍵(MLP の入力の空間)。pair つきだけ。入力の行 = その鍵、出力の列 = −alpha·r̂(gne nw heads が作る)
     take: str | None = None
+    # nw 用(FiSH+、kind map): direction = 写像の名前(gne nw map で作る)、k = 強さ α、rank = 使う階数(省くと写像の全部)。
+    # 上書きするニューロン・鍵は写像のファイルが持つ(docs/fish-plus.md)
+    rank: int | None = None
 
     def label(self) -> str:
         who = {"neuron": f"N{self.neuron}", "random": f"random{self.seed}", "direction": f"dir:{self.direction}",
                "head": f"H{self.head}", "expert_neuron": f"E{self.expert} N{self.neuron}", "expert": f"E{self.expert}",
                "shared": "S" if self.neuron is None else f"S N{self.neuron}",
                "ffn": "ffn", "attn": "attn"}.get(self.kind, str(self.kind))
+        if self.mode == "nw" and self.kind == "map":  # L12 map nw a1 @tensai r64
+            a = "a?" if self.k is None else f"a{self.k:g}"
+            return (f"L{self.layer} map nw {a}" + (f" @{self.direction}" if self.direction else "") + (f" r{self.rank}" if self.rank else "")
+                    + (f" k{self.kscale}" if self.kscale else ""))
         if self.mode == "nw":                        # L11 N2045 nw a1 @tsun.seg0 #scene&pos0
             a = "a?" if self.k is None else f"a{self.k:g}"
             return (f"L{self.layer} N{self.neuron}" + (f"+N{self.pair}" if self.pair is not None else "") + f" nw {a}"
@@ -232,7 +239,7 @@ class Recipe:
     def to_dict(self) -> dict:
         return {"name": self.name, "model_id": self.model_id, "dose_unit": self.dose_unit, "when": self.when,
                 # key(CHANGE-07)は keyed のときだけ載せる(他のユニットの記録・名前のハッシュを前と同じにする)
-                "units": [{f: v for f, v in asdict(u).items() if not (f in ("key", "key2", "pair", "s", "cap", "kscale", "remove", "take") and v is None)}
+                "units": [{f: v for f, v in asdict(u).items() if not (f in ("key", "key2", "pair", "s", "cap", "kscale", "remove", "take", "rank") and v is None)}
                           for u in self.units],
                 "ablate": self.ablate.to_dict() if self.ablate else None,
                 "sampling": self.sampling,
@@ -402,6 +409,24 @@ class Recipe:
                 raise GneError("BAD_RECIPE", f"{u}: kind 只能为 neuron / random / direction / head / expert_neuron / expert / shared / ffn / attn（ffn、attn 仅用于 keyed）")
 
     def _validate_nw(self, u: Unit) -> None:
+        if u.kind == "map":                        # FiSH+: 写像のユニット。鍵・ニューロンは写像のファイルが持つ
+            ex = "(示例 {layer: 12, kind: map, mode: nw, direction: 映射名称, alpha: 1})"
+            if u.k is None or not u.direction:
+                raise GneError("BAD_RECIPE", f"{u.label()}：映射单元需要映射名称（direction）和强度 alpha" + ex)
+            if not re.fullmatch(r"[\w.][\w.\-]*", str(u.direction)):
+                raise GneError("BAD_RECIPE", f"{u.label()}：映射名称 {u.direction!r} 无效（只能包含字母、数字、_、.、-）")
+            if u.rank is not None and int(u.rank) < 1:
+                raise GneError("BAD_RECIPE", f"{u.label()}：rank 至少为 1（{u.rank!r}）")
+            if any(v is not None for v in (u.neuron, u.pair, u.key, u.key2, u.s, u.cap, u.remove, u.take)):
+                raise GneError("BAD_RECIPE", f"{u.label()}：映射单元只能写 layer、direction、alpha、rank、kscale" + ex)
+            if u.kscale is not None and u.kscale != "auto":
+                try:
+                    ok = float(u.kscale) > 0
+                except ValueError:
+                    ok = False
+                if not ok:
+                    raise GneError("BAD_RECIPE", f"{u.label()}：kscale 必须是正数或 auto（{u.kscale!r}）")
+            return
         ex = "(例 {layer: 11, neuron: 2045, mode: nw, direction: NAME, key: SCENE, key2: POS, alpha: 1})"
         if u.kind != "neuron" or u.neuron is None:
             raise GneError("BAD_RECIPE", f"{u.label()}：nw 仅支持 dense 层的神经元" + ex)
@@ -491,6 +516,7 @@ _NUM = r"[+-]?[\d.]+(?:e[+-]?\d+)?"
 _NW_RE = re.compile(r"^(\d+):N(\d+)(?:\+N(\d+))?:nw:a(" + _NUM + r")(?:@(-?[\w.][\w.\-]*))?"
                     r"(?:#([\w.][\w.\-]*(?:~\d+)?)(?:&([\w.][\w.\-]*(?:~\d+)?))?)?"
                     r"(?:!s([\d.]+))?(?:!cap([\d.]+-[\d.]+))?(?:!k(auto|[\d.]+))?(?:!(rmbase|rm))?(?:!take([\w.][\w.\-]*))?$", re.I)
+_NW_MAP_RE = re.compile(r"^(\d+):map:nw:a(" + _NUM + r")@(-?[\w.][\w.\-]*)(?:!r(\d+))?(?:!k(auto|[\d.]+))?$", re.I)   # FiSH+: L:map:nw:aα@写像[!r階数][!k倍率]
 _KEY_NAME_RE = re.compile(r"[\w.][\w.\-]*(?:~\d+)?")      # 鍵の名前。比較用の鍵(ランダム対照)は NAME~j。先頭の - は不可(符号は alpha に)
 
 
@@ -520,6 +546,12 @@ def parse_unit(spec: str) -> Unit:
     鍵つきの書き込み(CHANGE-07)は "L:ffn:keyed:aα@DIR#KEY"(例 19:ffn:keyed:a1.25@zundamon_r#zundamon_k)。
     書き込み先は ffn(ffn_down)・attn(attn_output)・S(shared expert)・Ee(専門家 e)。@DIR / #KEY を省くとレシピの
     default_direction / default_key。@-DIR は α の符号に畳む(打ち消し)。KEY は比較用の鍵 NAME~j も可。"""
+    mm = _NW_MAP_RE.match(spec.strip())
+    if mm:
+        L, av, mname, rk, ks = mm.groups()
+        mname, alpha = fold_sign(mname, float(av))
+        return Unit(int(L), None, 0.0, "map", mode="nw", k=alpha, direction=mname, rank=None if rk is None else int(rk),
+                    kscale=None if ks is None else ks.lower())
     mn = _NW_RE.match(spec.strip())
     if mn:
         L, n, pair, av, dname, key, key2, sv, cap, ks, rm, take = mn.groups()
@@ -532,7 +564,8 @@ def parse_unit(spec: str) -> Unit:
         raise GneError("BAD_UNIT", f"无法读取 nw 单元 {spec!r}",
                        "L:Nn:nw:aα@方向#键（1 个键）、L:Nn:nw:aα@方向#场景键&位置键（2 个键）、"
                        "L:Nn+Nm:nw:aα@方向#键&返回 1 的键（带上限，2 个一组）。末尾可按此顺序附加 !s4、!cap0.4-0.8、!k4（或 !kauto）、"
-                       "!rm（移除分量）、!rmbase（只移除超过基准值的部分）、!takeKEY（用键预测移除量）")
+                       "!rm（移除分量）、!rmbase（只移除超过基准值的部分）、!takeKEY（用键预测移除量）。"
+                       "FiSH+ 的映射为 L:map:nw:aα@映射名称（后面可加 !r秩）")
     mk = _KEYED_RE.match(spec.strip())
     if mk:
         L, where, e, av, dname, key = mk.groups()
@@ -615,7 +648,8 @@ def _unit_from_yaml(u: dict) -> Unit:
                 cap=None if u.get("cap") in (None, "") else str(u["cap"]),
                 kscale=None if u.get("kscale") in (None, "") else str(u["kscale"]).lower(),
                 remove=None if u.get("remove") in (None, "") else str(u["remove"]),
-                take=None if u.get("take") in (None, "") else str(u["take"]))
+                take=None if u.get("take") in (None, "") else str(u["take"]),
+                rank=None if u.get("rank") in (None, "") else int(u["rank"]))
     if unit.mode == "nw":
         unit.k = None if u.get("alpha", u.get("k")) is None else float(u.get("alpha", u.get("k")))
     if unit.mode in ("keyed", "nw") and unit.direction:
@@ -720,7 +754,7 @@ def unit_details(weights, stats, recipe: Recipe, dirs: DirLoader | None = None) 
             rows.append({"layer": u.layer, "neuron": u.neuron, "kind": u.kind, "seed": None, "dose": 0.0, "norm": 0.0,
                          "rel_push": None, "rho": None, "add": None, "down_norm": None, "mode": "nw", "k": u.k, "alpha": u.k,
                          "direction": u.direction or recipe.default_direction, "key": u.key or recipe.default_key,
-                         "key2": u.key2, "pair": u.pair, "s": u.s, "cap": u.cap})
+                         "key2": u.key2, "pair": u.pair, "s": u.s, "cap": u.cap, **({"rank": u.rank} if u.kind == "map" else {})})
             continue
         if u.mode in ("gain", "query", "route", "proj"):
             rows.append({"layer": u.layer, "neuron": u.neuron, "kind": u.kind, "seed": None,
@@ -1055,6 +1089,8 @@ def unit_identity(u: Unit, default_direction: str | None = None, default_key: st
     方向・鍵(省いたものはレシピの既定で埋める)。強さ(dose・k)は含めない。同じ部品でも方向が違えば別のユニット。"""
     d = u.direction or (default_direction if u.mode in _DIRECTED else None)
     k = u.key or (default_key if u.mode in ("keyed", "nw") else None)
+    if u.kind == "map":                             # FiSH+: 鍵は写像が持つ(レシピの既定の鍵は関係しない)
+        k = None
     return (u.layer, u.kind, u.mode, u.head, u.neuron, u.expert, u.seed, u.pair, d, k, u.key2, u.seek)
 
 
@@ -1070,7 +1106,7 @@ def add_units(recipe: Recipe, units: list[Unit], *, replace: bool = False) -> tu
         if u.mode in _DIRECTED and not (u.direction or dd):
             raise GneError("BAD_RECIPE", f"{u.label()}：没有方向",
                            "请在单元末尾添加 @方向名称，或加入具有默认方向（default_direction）的配方")
-        if u.mode in ("keyed", "nw") and not (u.key or dk):
+        if u.mode in ("keyed", "nw") and u.kind != "map" and not (u.key or dk):
             raise GneError("BAD_RECIPE", f"{u.label()}：没有键",
                            "请在单元中添加 #键名称，或加入具有默认键（default_key）的配方")
         key = unit_identity(u, dd, dk)
@@ -1110,7 +1146,7 @@ def combine_recipes(recipes: list[Recipe], name: str | None = None) -> Recipe:
             u = dataclasses.replace(u)
             if u.mode in ("proj", "keyed", "nw") and not u.direction:
                 u.direction = r.default_direction
-            if u.mode in ("keyed", "nw") and not u.key:
+            if u.mode in ("keyed", "nw") and u.kind != "map" and not u.key:
                 u.key = r.default_key
             units.append(u)
     first = recipes[0]

@@ -464,6 +464,8 @@ gne nw check --recipe R --contrast C --max-tokens 2048 --pos-bins 0,1-3,4-15,16-
 - **目前还做不到的事。** FiSH 写入的是每个回复分段一条固定方向，它承载的是在每条回复中以相同方式出现的语气。措辞取决于对方说了什么的人格（病娇：对对方和谁外出产生嫉妒等）没有出现：用通常的方向创建方式，40 个问题中有 0～2 个回复符合人格（system 提示词为 36～38 个），尝试五种方向创建方式后最好也只有约一半，且每四条回复中有一条没有贴合提问。详情见 [docs/fish.md](docs/fish.md) §8。
 - 限制：大部分测量来自一种人格、一个场景和 4B 模型，且只有一种读法；第二个模型和第二种人格都只测过一次。这是我们的判断，并非实测事实：在 4B 模型上，这种创建方向的方式可能已接近其上限。
 
+**FiSH+（`gne nw map`，单元 `L:map:nw:aα@名称`）。** FiSH 在键打开的位置写入一条固定方向。FiSH+ 则用线性映射从该位置的 MLP 输入生成要写入的向量，因此可以写入随位置变化的内容（例如模型自报的名字）。它读取模型在 system 提示词指令下写出的回复，分别在有指令和无指令时各读一次，再用岭回归和奇异值分解求解场景键与低秩映射（不使用反向传播）。映射的每个分量对应一对带上限的神经元，一个场景门控控制整个映射的开关。`gne nw map` 会为候选层构建映射，并打印在留出问题上的预估；`gne nw map-check` 会应用单元并测量；层、秩和强度由你根据这些数字选择。它和其他 `nw` 单元一样通过 LoRA 应用。此实现只在一个小型模型（Qwen3-0.6B）上测量过；用法见 [docs/fish-plus.md](docs/fish-plus.md)，原始实验见 [FiSH 与 FiSH+ 文章](https://github.com/balaena01/fish-steering/blob/main/paper/README.md)（日语）。
+
 ### 实际使用测试：按真实用法检验文件
 
 `gne eval` 是快速检查：它在单个文件上缩放配方，并询问短问题。`gne fieldtest` 检验模型文件在真实使用中是否可靠，并在文件之间进行比较。它会启动开启思考和采样的 `llama-server`，让模型执行长任务和工具调用任务，并报告答案达到 token 上限的频率、陷入短周期或长周期循环的频率、因推理始终未完成而导致正文为空的频率、是否在需要时以完整参数调用正确的工具、是否在无需调用时不调用工具，以及模型能否在工具结果之后继续。perplexity 由 gne 重新读取相同参考文本计算，因此可直接测量合并后的文件，而 `gne eval` 无法做到这一点。
@@ -614,6 +616,7 @@ python -m pytest -q
 
 文档为日语：
 - [docs/fish.md](docs/fish.md)：FiSH（计算生成的神经元，`nw`）：公式、工作流程和限制。
+- [docs/fish-plus.md](docs/fish-plus.md)：FiSH+（`gne nw map`）：用场景门控和岭回归求出的低秩映射，把指令下的回复写入神经元。
 - [docs/verification.md](docs/verification.md)：哪些内容已与 llama.cpp 验证，以及发现。
 - [docs/measurements.md](docs/measurements.md)：耗时与吞吐量。
 - [docs/agent_playbook.md](docs/agent_playbook.md)：如何解读结果。
